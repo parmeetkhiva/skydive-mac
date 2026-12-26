@@ -184,7 +184,7 @@ final class OfflineScreenLocator: Sendable {
 
                         let target = LocatedScreenTarget(
                             label: text,
-                            center: NormalizedPoint(x: nx + nw / 2.0, y: ny + nh / 2.0),
+                            center: SkydiveCore.NormalizedPoint(x: nx + nw / 2.0, y: ny + nh / 2.0),
                             normalizedX: min(max(nx, 0), 1),
                             normalizedY: min(max(ny, 0), 1),
                             normalizedWidth: min(max(nw, 0.01), 1),
