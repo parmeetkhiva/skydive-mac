@@ -2,7 +2,6 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import Foundation
-import Security
 import Speech
 
 @MainActor
@@ -12,19 +11,23 @@ final class PermissionsManager: ObservableObject {
     @Published private(set) var hasMicrophone = false
     @Published private(set) var hasSpeechRecognition = false
 
-    var allCorePermissionsGranted: Bool {
-        hasScreenRecording && hasAccessibility && hasMicrophone
-    }
+    private var verifiedScreenCaptureInSession = false
 
     init() {
         refresh()
     }
 
     func refresh() {
-        hasScreenRecording = CGPreflightScreenCaptureAccess()
+        hasScreenRecording = verifiedScreenCaptureInSession || CGPreflightScreenCaptureAccess()
         hasAccessibility = AXIsProcessTrusted()
         hasMicrophone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         hasSpeechRecognition = SFSpeechRecognizer.authorizationStatus() == .authorized
+    }
+
+    /// Marks Screen Recording as verified once a real screenshot succeeds (overrides stale CGPreflightScreenCaptureAccess cache).
+    func markScreenRecordingVerified() {
+        verifiedScreenCaptureInSession = true
+        hasScreenRecording = true
     }
 
     func requestScreenRecording() {
@@ -60,6 +63,28 @@ final class PermissionsManager: ObservableObject {
         }
     }
 
+    /// Clears stale macOS TCC entries for `com.skydive.mac` (common after replacing an ad-hoc signed .app update)
+    /// so macOS prompts cleanly for the current binary.
+    func resetStalePermissions() async -> String {
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.skydive.mac"
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                for service in ["ScreenCapture", "Accessibility"] {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                    proc.arguments = ["reset", service, bundleId]
+                    try? proc.run()
+                    proc.waitUntilExit()
+                }
+                continuation.resume()
+            }
+        }
+        verifiedScreenCaptureInSession = false
+        refresh()
+        openPrivacyPane("Privacy_ScreenCapture")
+        return "Reset stale TCC entries for \(bundleId). Toggle Skydive ON in Screen Recording & Accessibility, then quit & reopen Skydive."
+    }
+
     func openPrivacyPane(_ anchor: String) {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
             NSWorkspace.shared.open(url)
@@ -67,50 +92,24 @@ final class PermissionsManager: ObservableObject {
     }
 }
 
-enum KeychainStore {
-    private static let service = "com.skydive.mac"
-    private static let apiKeyAccount = "openai_api_key"
+/// Plain local preference store for manually entered API keys (NO macOS Keychain access, NO Keychain password popups).
+enum APIKeyLocalStore {
+    private static let key = "com.skydive.mac.manual_api_key.v1"
 
-    static func saveAPIKey(_ value: String) {
+    static func save(_ value: String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            deleteAPIKey()
-            return
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: key)
         }
-        let data = Data(trimmed.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: apiKeyAccount
-        ]
-        SecItemDelete(query as CFDictionary)
-        var attributes = query
-        attributes[kSecValueData as String] = data
-        SecItemAdd(attributes as CFDictionary, nil)
     }
 
-    static func loadAPIKey() -> String {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: apiKeyAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return ""
-        }
-        return String(decoding: data, as: UTF8.self)
+    static func load() -> String {
+        UserDefaults.standard.string(forKey: key) ?? ""
     }
 
-    static func deleteAPIKey() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: apiKeyAccount
-        ]
-        SecItemDelete(query as CFDictionary)
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
     }
 }

@@ -5,6 +5,15 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var coordinator: SkydiveCoordinator
     @ObservedObject var permissions: PermissionsManager
+    @State private var showAPIKey = false
+
+    private let geminiPresets = [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-helium",
+        "gemini-4-neon"
+    ]
 
     var body: some View {
         TabView {
@@ -21,7 +30,7 @@ struct SettingsView: View {
                 .tabItem { Label("Permissions", systemImage: "lock.shield") }
         }
         .padding(18)
-        .frame(width: 600, height: 470)
+        .frame(width: 620, height: 500)
     }
 
     private var aiEngineTab: some View {
@@ -36,26 +45,74 @@ struct SettingsView: View {
 
                 switch coordinator.settings.provider {
                 case .gemini:
-                    SecureField("Google Gemini API Key (saved in macOS Keychain)", text: $coordinator.apiKey)
-                    TextField("Default Gemini Model", text: $coordinator.settings.geminiModelDefault)
+                    HStack(spacing: 8) {
+                        if showAPIKey {
+                            TextField("Paste Google Gemini API Key (AIza…)", text: $coordinator.apiKey)
+                                .textFieldStyle(.roundedBorder)
+                        } else {
+                            SecureField("Paste Google Gemini API Key (AIza…)", text: $coordinator.apiKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        Button(showAPIKey ? "Hide" : "Show") {
+                            showAPIKey.toggle()
+                        }
+                        .controlSize(.small)
+
+                        if !coordinator.apiKey.isEmpty {
+                            Button("Clear") {
+                                coordinator.apiKey = ""
+                                coordinator.geminiTestStatus = nil
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Text("Stored locally in app preferences — NO macOS Keychain prompt.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack {
+                        TextField("Default Gemini Model", text: $coordinator.settings.geminiModelDefault)
+                        Menu("Presets") {
+                            ForEach(geminiPresets, id: \.self) { model in
+                                Button(model) {
+                                    coordinator.settings.geminiModelDefault = model
+                                }
+                            }
+                        }
+                        .frame(width: 90)
+                    }
+
                     TextField("Fastest Gemini Model", text: $coordinator.settings.geminiModelFastest)
+
                     Stepper(
                         "Max autonomous steps per task: \(coordinator.settings.maxAutonomousStepsPerTask)",
                         value: $coordinator.settings.maxAutonomousStepsPerTask,
                         in: 5...40,
                         step: 1
                     )
-                    HStack {
-                        Text("Supports gemini-3.8-flash, gemini-3.5-flash-lite, gemini-helium, gemini-4-neon.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
+
+                    HStack(spacing: 10) {
+                        Button("Test Gemini API") {
+                            coordinator.testGeminiAPIKey()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
                         Button("Get Gemini API Key ↗") {
                             if let url = URL(string: "https://aistudio.google.com/apikey") {
                                 NSWorkspace.shared.open(url)
                             }
                         }
                         .controlSize(.small)
+                    }
+
+                    if let status = coordinator.geminiTestStatus {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(status.hasPrefix("✓") ? .green : .orange)
+                            .textSelection(.enabled)
                     }
 
                 case .localOllama:
@@ -68,7 +125,7 @@ struct SettingsView: View {
                         in: 5...40,
                         step: 1
                     )
-                    Text("100% offline multi-step vision loop via Ollama (`ollama pull qwen2.5vl:7b`) or LM Studio. Falls back to built-in offline Mac commands if Ollama is stopped.")
+                    Text("100% offline multi-step vision loop via Ollama (`ollama pull qwen2.5vl:7b`) or LM Studio.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -157,14 +214,14 @@ struct SettingsView: View {
             Section("macOS Privacy Permissions") {
                 permissionRow(
                     title: "Screen Recording",
-                    detail: "Allows Skydive to capture fresh screenshots (excluding its HUD) for Gemini / Ollama / Vision OCR.",
+                    detail: "Allows Skydive to see your desktop (ScreenCaptureKit + screencapture fallback).",
                     granted: permissions.hasScreenRecording,
                     action: permissions.requestScreenRecording
                 )
 
                 permissionRow(
                     title: "Accessibility",
-                    detail: "Allows Skydive to read UI buttons, control mouse & keyboard, snap windows, and detect Esc ×2.",
+                    detail: "Allows Skydive to control mouse cursor, keyboard, UI buttons, and detect Esc ×2.",
                     granted: permissions.hasAccessibility,
                     action: permissions.requestAccessibility
                 )
@@ -183,12 +240,37 @@ struct SettingsView: View {
                     action: permissions.requestSpeechRecognition
                 )
 
-                HStack {
+                HStack(spacing: 10) {
+                    Button("Test Screen Capture Now") {
+                        coordinator.testScreenCaptureNow()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("Reset Stale Permissions") {
+                        coordinator.resetStalePermissions()
+                    }
+                    .controlSize(.small)
+                    .help("Fixes macOS ignoring Screen Recording / Accessibility after replacing an older version of Skydive")
+
                     Spacer()
-                    Button("Refresh Status") {
+
+                    Button("Refresh") {
                         permissions.refresh()
                     }
+                    .controlSize(.small)
                 }
+
+                if let status = coordinator.screenTestStatus {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(status.hasPrefix("✓") ? .green : .orange)
+                        .textSelection(.enabled)
+                }
+
+                Text("Tip: After replacing Skydive with a newer .dmg, click \"Reset Stale Permissions\", toggle Skydive ON in Screen Recording & Accessibility, then quit & reopen Skydive once.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

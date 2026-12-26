@@ -9,14 +9,17 @@ final class SkydiveCoordinator: ObservableObject {
     @Published var settings: SkydiveSettings {
         didSet { saveSettings() }
     }
+    /// Manually entered API key stored in plain app UserDefaults (NO macOS Keychain access).
     @Published var apiKey: String {
-        didSet { KeychainStore.saveAPIKey(apiKey) }
+        didSet { APIKeyLocalStore.save(apiKey) }
     }
     @Published var isHUDVisible: Bool = true
     @Published var isDrawerExpanded: Bool = false
     @Published var lastErrorMessage: String? = nil
     @Published var activeAutonomousStep: Int = 0
     @Published var activeAutonomousMaxSteps: Int = 0
+    @Published var screenTestStatus: String? = nil
+    @Published var geminiTestStatus: String? = nil
 
     let permissions = PermissionsManager()
     let audioService = RealtimeAudioService()
@@ -37,13 +40,12 @@ final class SkydiveCoordinator: ObservableObject {
     private static let settingsStorageKey = "com.skydive.mac.settings.v3"
 
     init() {
-        let existingKey = KeychainStore.loadAPIKey()
+        let existingKey = APIKeyLocalStore.load()
         let loadedSettings: SkydiveSettings
         if let data = UserDefaults.standard.data(forKey: Self.settingsStorageKey),
            let decoded = try? JSONDecoder().decode(SkydiveSettings.self, from: data) {
             loadedSettings = decoded
         } else {
-            // Default to Gemini when a key is saved, otherwise Offline Built-in Mac Engine until user selects Gemini/Ollama
             loadedSettings = SkydiveSettings(provider: existingKey.isEmpty ? .offlineNative : .gemini)
         }
         self.settings = loadedSettings
@@ -100,6 +102,61 @@ final class SkydiveCoordinator: ObservableObject {
         onHideHUDRequested()
     }
 
+    // MARK: - Live Diagnostics (Settings Buttons)
+
+    func testScreenCaptureNow() {
+        screenTestStatus = "Testing live screen capture…"
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await self.screenCapture.captureFreshFrameWithDiagnostics()
+            if let frame = result.frame {
+                self.permissions.markScreenRecordingVerified()
+                self.screenTestStatus = "✓ Working — captured \(frame.width)×\(frame.height) via \(result.method) (\(frame.jpegData.count / 1024) KB)"
+            } else {
+                self.screenTestStatus = "✗ \(result.errorMessage ?? "Screen capture failed.")"
+            }
+        }
+    }
+
+    func resetStalePermissions() {
+        screenTestStatus = "Resetting stale macOS permissions…"
+        Task { [weak self] in
+            guard let self else { return }
+            let msg = await self.permissions.resetStalePermissions()
+            self.screenTestStatus = msg
+        }
+    }
+
+    func testGeminiAPIKey() {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            geminiTestStatus = "✗ Paste your Gemini API key above first."
+            return
+        }
+        let model = settings.activeGeminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        geminiTestStatus = "Testing \(model)…"
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let testInput = AgentStepInput(
+                    goal: "Respond with task_complete saying 'Gemini connection OK'. Do not click anything.",
+                    stepNumber: 1,
+                    maxSteps: 1,
+                    mode: .guide,
+                    settings: self.settings,
+                    apiKey: trimmedKey
+                )
+                let actions = try await self.geminiPlanner.planNextStep(testInput)
+                self.geminiTestStatus = "✓ Connected to \(model) (\(actions.count) action(s) parsed)"
+            } catch {
+                self.geminiTestStatus = "✗ \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Voice & Text Input
+
     func toggleMicrophone() {
         lastErrorMessage = nil
         permissions.refresh()
@@ -115,7 +172,7 @@ final class SkydiveCoordinator: ObservableObject {
                 permissions.requestSpeechRecognition()
             }
             audioService.startListening(settings: settings)
-            startScreenCaptureIfPermitted()
+            startBackgroundScreenStream()
         } else {
             audioService.stopListening()
         }
@@ -131,7 +188,6 @@ final class SkydiveCoordinator: ObservableObject {
             return
         }
 
-        // Allow saying "continue" to resume an autonomous task paused at maxSteps or usage notice
         if (lower == "continue" || lower == "resume" || lower == "keep going"), let goal = activeGoal {
             lastErrorMessage = nil
             session.usageNoticeMessage = nil
@@ -149,11 +205,10 @@ final class SkydiveCoordinator: ObservableObject {
             return
         }
 
-        startScreenCaptureIfPermitted()
+        startBackgroundScreenStream()
 
         let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if settings.provider == .gemini && !hasKey {
-            // Fall back smoothly to offline engine if user selected Gemini but hasn't added a key yet
             runSingleShotOffline(goal: trimmed, showGeminiHint: true)
             return
         }
@@ -257,26 +312,28 @@ final class SkydiveCoordinator: ObservableObject {
             activeAutonomousStep = step
             session.phase = .thinking
 
-            // 1. Observe: capture fresh desktop screenshot (excluding Skydive HUD) + live macOS Accessibility UI map
-            permissions.refresh()
-            if !permissions.hasScreenRecording {
-                lastErrorMessage = "Grant Screen Recording in Settings (⌘,) so \(settings.provider.shortBadge) can see your screen."
-                permissions.requestScreenRecording()
-                session.pauseForHumanInput(reason: "Grant Screen Recording permission")
+            // 1. Observe: directly attempt live capture (ScreenCaptureKit -> screencapture CLI fallback).
+            // Never hard-block on stale CGPreflightScreenCaptureAccess()!
+            let captureResult = await screenCapture.captureFreshFrameWithDiagnostics()
+            if captureResult.frame != nil {
+                permissions.markScreenRecordingVerified()
+            } else if let errMsg = captureResult.errorMessage {
+                lastErrorMessage = errMsg
+                session.messages.append(SessionMessage(role: .system, text: errMsg))
+                session.pauseForHumanInput(reason: "Screen capture blocked — open Settings (⌘,) → Permissions")
                 return
             }
 
-            let freshFrame = await screenCapture.captureFreshFrame()
             let uiContext = inputExecutor.captureDesktopUIContext()
 
-            // 2. Plan: ask Google Gemini or Local Ollama Vision AI for next 1-3 actions
+            // 2. Plan: send live screenshot + Accessibility UI map to Google Gemini or Local Ollama
             let input = AgentStepInput(
                 goal: goal,
                 stepNumber: step,
                 maxSteps: maxSteps,
                 completedStepLogs: completedStepLogs,
                 history: session.messages,
-                latestFrame: freshFrame,
+                latestFrame: captureResult.frame,
                 uiContext: uiContext,
                 mode: session.mode,
                 settings: settings,
@@ -319,7 +376,6 @@ final class SkydiveCoordinator: ObservableObject {
             try? await Task.sleep(nanoseconds: settleMs * 1_000_000)
         }
 
-        // Reached max steps cleanly without looping forever
         session.phase = .pausedByUser(reason: "Paused after \(maxSteps) steps — say \"continue\" to keep going")
         session.messages.append(SessionMessage(role: .system, text: "Paused after \(maxSteps) autonomous steps. Type or say \"continue\" to run more steps."))
     }
@@ -329,13 +385,16 @@ final class SkydiveCoordinator: ObservableObject {
         clearAutonomousGoalState()
         activeTask = Task { [weak self] in
             guard let self else { return }
-            let frame = await self.screenCapture.captureFreshFrame()
+            let captureResult = await self.screenCapture.captureFreshFrameWithDiagnostics()
+            if captureResult.frame != nil {
+                self.permissions.markScreenRecordingVerified()
+            }
             let input = AgentStepInput(
                 goal: goal,
                 stepNumber: 1,
                 maxSteps: 1,
                 history: self.session.messages,
-                latestFrame: frame,
+                latestFrame: captureResult.frame,
                 uiContext: self.inputExecutor.captureDesktopUIContext(),
                 mode: self.session.mode,
                 settings: self.settings,
@@ -345,7 +404,7 @@ final class SkydiveCoordinator: ObservableObject {
                 let actions = try await self.offlinePlanner.planNextStep(input)
                 try Task.checkCancellation()
                 if showGeminiHint {
-                    self.lastErrorMessage = "Add your Gemini API key in Settings (⌘,) for complex multi-step tasks (ran offline fallback)."
+                    self.lastErrorMessage = "Enter your Gemini API key in Settings (⌘,) for complex multi-step tasks (ran offline fallback)."
                 }
                 self.session.enqueuePlannedActions(actions)
                 _ = await self.drainPendingQueue()
@@ -358,8 +417,6 @@ final class SkydiveCoordinator: ObservableObject {
         }
     }
 
-    /// Executes pending actions. Returns `true` if the autonomous loop should stop or pause
-    /// (confirmation requested, usage checkpoint, `taskComplete`, `askUser`, or missing permission).
     private func drainPendingQueue() async -> Bool {
         let policy = DestructiveActionPolicy(
             enabled: settings.requireConfirmationForDestructiveActions
@@ -370,7 +427,6 @@ final class SkydiveCoordinator: ObservableObject {
                 policy: policy,
                 autoPauseThreshold: settings.autoPauseStepThreshold
             ) else {
-                // Check if paused for confirmation or usage notice
                 if case .awaitingConfirmation = session.phase { return true }
                 if case .pausedByUser = session.phase { return true }
                 return false
@@ -387,7 +443,6 @@ final class SkydiveCoordinator: ObservableObject {
         return true
     }
 
-    /// Returns `true` if execution was interrupted (e.g. missing Accessibility permission).
     private func executeSingleAction(_ action: ComputerAction) async -> Bool {
         switch action {
         case .reply(let text, let speak):
@@ -423,14 +478,14 @@ final class SkydiveCoordinator: ObservableObject {
 
             permissions.refresh()
             if needsAccessibility && !permissions.hasAccessibility {
-                lastErrorMessage = "Grant Accessibility in System Settings to control mouse & keyboard."
+                lastErrorMessage = "Grant Accessibility in System Settings (or click Reset Stale Permissions in Settings → Permissions)."
                 permissions.requestAccessibility()
                 session.pauseForHumanInput(reason: "Grant Accessibility permission in System Settings")
                 return true
             }
 
             do {
-                let frame = screenCapture.currentFrame()
+                let frame = await screenCapture.captureFreshFrame()
                 let outcome = try await inputExecutor.execute(
                     action,
                     speed: settings.actionSpeed,
@@ -465,9 +520,7 @@ final class SkydiveCoordinator: ObservableObject {
         activeAutonomousMaxSteps = 0
     }
 
-    private func startScreenCaptureIfPermitted() {
-        permissions.refresh()
-        guard permissions.hasScreenRecording else { return }
+    private func startBackgroundScreenStream() {
         let interval = settings.modelSpeed.frameIntervalMs
         Task {
             try? await screenCapture.start(frameIntervalMs: interval)
