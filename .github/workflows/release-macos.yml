@@ -30,12 +30,15 @@ jobs:
           fi
 
       - name: Import Apple Developer ID certificate (optional)
-        if: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD || 'skydive-ci-keychain' }}
         run: |
+          if [[ -z "${MACOS_CERTIFICATE_P12:-}" ]]; then
+            echo "No Developer ID certificate configured; building ad-hoc signed DMG."
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/skydive-signing.keychain-db"
           CERT_PATH="$RUNNER_TEMP/certificate.p12"
           echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
