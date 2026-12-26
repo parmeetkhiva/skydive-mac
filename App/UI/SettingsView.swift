@@ -7,11 +7,11 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
-            speedAndGeneralTab
-                .tabItem { Label("Speed & Behavior", systemImage: "gauge.with.dots.needle.67percent") }
+            offlineEngineTab
+                .tabItem { Label("Offline Engine", systemImage: "desktopcomputer") }
 
-            providerAndKeysTab
-                .tabItem { Label("AI Provider", systemImage: "key.fill") }
+            speedAndGeneralTab
+                .tabItem { Label("Speed & Voice", systemImage: "gauge.with.dots.needle.67percent") }
 
             safetyAndInstructionsTab
                 .tabItem { Label("Safety & Memory", systemImage: "shield.checkered") }
@@ -20,12 +20,40 @@ struct SettingsView: View {
                 .tabItem { Label("Permissions", systemImage: "lock.shield") }
         }
         .padding(18)
-        .frame(width: 560, height: 430)
+        .frame(width: 580, height: 450)
+    }
+
+    private var offlineEngineTab: some View {
+        Form {
+            Section("100% Offline Mac Control (No ChatGPT / Cloud Required)") {
+                Picker("Control Engine", selection: $coordinator.settings.provider) {
+                    ForEach(BackendProvider.allCases) { provider in
+                        Text(provider.displayName).tag(provider)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+
+                if coordinator.settings.provider == .offlineNative {
+                    Text("Uses native macOS Accessibility UI tree, on-device Apple Vision OCR, AppleScript, and CGEvent to click any visible element, manage apps/windows, adjust volume/dark mode/media, type, and run local commands with zero internet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    TextField("Local Server Base URL", text: $coordinator.settings.localServerBaseURL)
+                    TextField("Default Local Vision Model", text: $coordinator.settings.localVisionModelDefault)
+                    TextField("Fastest Local Vision Model", text: $coordinator.settings.localVisionModelFastest)
+                    SecureField("Optional Local Server Token (leave blank for Ollama)", text: $coordinator.apiKey)
+                    Text("Tip: Install Ollama locally and run `ollama pull qwen2.5vl:7b` for 100% offline visual AI reasoning. If Ollama is stopped, Skydive automatically falls back to the built-in offline Mac engine.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 
     private var speedAndGeneralTab: some View {
         Form {
-            Section("Model Speed (How Fast Skydive Thinks)") {
+            Section("Model & Capture Speed") {
                 Picker("Model Speed", selection: $coordinator.settings.modelSpeed) {
                     ForEach(ModelSpeed.allCases) { speed in
                         Text("\(speed.displayName) — \(speed.subtitle)").tag(speed)
@@ -34,7 +62,7 @@ struct SettingsView: View {
                 .pickerStyle(.radioGroup)
             }
 
-            Section("Action Speed (How Fast Skydive Clicks & Types)") {
+            Section("Action Speed (Cursor & Typing)") {
                 Picker("Action Speed", selection: $coordinator.settings.actionSpeed) {
                     ForEach(ActionSpeed.allCases) { speed in
                         Text("\(speed.displayName) — \(speed.subtitle)").tag(speed)
@@ -43,39 +71,14 @@ struct SettingsView: View {
                 .pickerStyle(.radioGroup)
             }
 
-            Section("Session Defaults") {
+            Section("Voice & Defaults") {
                 Picker("Default Mode", selection: $coordinator.settings.defaultMode) {
-                    Text("Act (Control mouse & keyboard)").tag(SkydiveMode.act)
-                    Text("Guide (On-screen pointers & notes only)").tag(SkydiveMode.guide)
+                    Text("Act (Control mouse, keyboard & system)").tag(SkydiveMode.act)
+                    Text("Guide (Highlight elements on screen only)").tag(SkydiveMode.guide)
                 }
 
+                Toggle("Prefer 100% on-device offline speech recognition", isOn: $coordinator.settings.preferOnDeviceSpeech)
                 Toggle("Speak assistant replies aloud", isOn: $coordinator.settings.speakResponses)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var providerAndKeysTab: some View {
-        Form {
-            Section("Backend") {
-                Picker("Provider", selection: $coordinator.settings.provider) {
-                    ForEach(BackendProvider.allCases) { provider in
-                        Text(provider.displayName).tag(provider)
-                    }
-                }
-
-                if coordinator.settings.provider != .demo {
-                    SecureField("API Key (stored in macOS Keychain)", text: $coordinator.apiKey)
-                    TextField("API Base URL", text: $coordinator.settings.apiBaseURL)
-                    TextField("Default Vision Model", text: $coordinator.settings.visionModelDefault)
-                    TextField("Fastest Vision Model", text: $coordinator.settings.visionModelFastest)
-                }
-
-                if coordinator.settings.provider == .openAI {
-                    TextField("Realtime Voice WebSocket URL", text: $coordinator.settings.realtimeWebSocketURL)
-                    TextField("Realtime Voice Model", text: $coordinator.settings.realtimeVoiceModel)
-                    TextField("Voice Name", text: $coordinator.settings.realtimeVoiceName)
-                }
             }
         }
         .formStyle(.grouped)
@@ -85,12 +88,12 @@ struct SettingsView: View {
         Form {
             Section("Oversight Guardrails") {
                 Toggle(
-                    "Pause and ask confirmation before destructive or outbound actions",
+                    "Pause and ask confirmation before destructive or high-impact actions",
                     isOn: $coordinator.settings.requireConfirmationForDestructiveActions
                 )
 
                 Stepper(
-                    "Usage checkpoint pause every \(coordinator.settings.autoPauseStepThreshold) steps",
+                    "Pause checkpoint every \(coordinator.settings.autoPauseStepThreshold) steps",
                     value: $coordinator.settings.autoPauseStepThreshold,
                     in: 5...100,
                     step: 5
@@ -98,7 +101,7 @@ struct SettingsView: View {
 
                 LabeledContent("Emergency Halt", value: "Press Esc twice within 1 second")
                 LabeledContent("Human Priority", value: "Moving mouse or typing yields control immediately")
-                LabeledContent("Toggle HUD", value: "⌥ Space from any app")
+                LabeledContent("Toggle HUD / Quit", value: "⌥ Space to toggle • ⌘Q or red × button to quit")
             }
 
             Section("Custom Instructions") {
@@ -120,31 +123,31 @@ struct SettingsView: View {
 
     private var permissionsTab: some View {
         Form {
-            Section("macOS Privacy Permissions") {
+            Section("macOS Privacy Permissions (All Processing Stays On-Device)") {
                 permissionRow(
                     title: "Screen Recording",
-                    detail: "Allows Skydive to see your desktop in real time via ScreenCaptureKit.",
+                    detail: "Allows on-device Vision OCR & local screen capture to find buttons on screen.",
                     granted: permissions.hasScreenRecording,
                     action: permissions.requestScreenRecording
                 )
 
                 permissionRow(
                     title: "Accessibility",
-                    detail: "Allows Skydive to click, type, and detect Double-Escape / hardware priority.",
+                    detail: "Allows Skydive to read UI buttons, snap windows, click/type, and detect Esc ×2.",
                     granted: permissions.hasAccessibility,
                     action: permissions.requestAccessibility
                 )
 
                 permissionRow(
                     title: "Microphone",
-                    detail: "Enables real-time voice commands and live mid-task steering.",
+                    detail: "Enables offline voice control via your Mac's microphone.",
                     granted: permissions.hasMicrophone,
                     action: permissions.requestMicrophone
                 )
 
                 permissionRow(
-                    title: "Speech Recognition (Optional Local Fallback)",
-                    detail: "Used when speaking in Demo or Custom OpenAI-Compatible mode.",
+                    title: "Speech Recognition",
+                    detail: "Powers 100% on-device macOS voice transcription (no cloud required).",
                     granted: permissions.hasSpeechRecognition,
                     action: permissions.requestSpeechRecognition
                 )

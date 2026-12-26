@@ -165,7 +165,46 @@ public struct DestructiveActionPolicy: Sendable {
             }
             return .allow
 
-        case .moveMouse, .drag, .scroll, .openApp, .wait, .annotate, .clearAnnotations, .reply:
+        case .clickElementNamed(let query, _, _):
+            let desc = query.lowercased()
+            for term in Self.highRiskButtonTerms + extraTerms {
+                if desc.contains(term) {
+                    return .requireConfirmation(
+                        reason: "This click targets \"\(query)\", which may send data or permanently modify items.",
+                        severity: .high
+                    )
+                }
+            }
+            return .allow
+
+        case .systemCommand(let cmd):
+            switch cmd {
+            case .emptyTrash:
+                return .requireConfirmation(
+                    reason: "Emptying the Trash permanently deletes all files inside it.",
+                    severity: .high
+                )
+            case .sleepMac:
+                return .requireConfirmation(
+                    reason: "This will put your Mac to sleep immediately.",
+                    severity: .medium
+                )
+            case .runShellCommand(let command):
+                let lower = command.lowercased()
+                for pattern in Self.highRiskTypedPatterns + ["sudo ", "diskutil erase", "killall "] + extraTerms {
+                    if lower.contains(pattern) {
+                        return .requireConfirmation(
+                            reason: "Shell command contains high-impact operation \"\(pattern)\".",
+                            severity: .high
+                        )
+                    }
+                }
+                return .allow
+            default:
+                return .allow
+            }
+
+        case .moveMouse, .drag, .scroll, .openApp, .wait, .annotate, .clearAnnotations, .reply, .highlightElementNamed:
             return .allow
         }
     }

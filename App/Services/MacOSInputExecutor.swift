@@ -1,13 +1,24 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import SkydiveCore
 
-/// Executes native macOS cursor, click, drag, scroll, typing, shortcut, and app-launch actions
-/// with smooth action-speed interpolation and synthetic event tagging for Hardware Priority.
+/// Result feedback returned after executing a macOS action (e.g. shell output or AX/OCR match info).
+struct ActionExecutionOutcome: Sendable {
+    let feedbackMessage: String?
+    let producedAnnotation: ScreenAnnotation?
+}
+
+/// Executes native macOS cursor, click, drag, scroll, typing, shortcut, app-launch, window-management,
+/// system-control, and offline AX/OCR target clicks completely offline.
 @MainActor
 final class MacOSInputExecutor {
-    func execute(_ action: ComputerAction, speed: ActionSpeed) async throws {
+    private let screenLocator = OfflineScreenLocator()
+
+    func execute(_ action: ComputerAction, speed: ActionSpeed, latestFrame: ScreenFrame?) async throws -> ActionExecutionOutcome {
+        var outcome = ActionExecutionOutcome(feedbackMessage: nil, producedAnnotation: nil)
+
         switch action {
         case .moveMouse(let point):
             try await smoothMove(to: screenPoint(from: point), durationMs: speed.cursorMoveDurationMs)
@@ -16,6 +27,45 @@ final class MacOSInputExecutor {
             let dest = screenPoint(from: point)
             try await smoothMove(to: dest, durationMs: speed.cursorMoveDurationMs)
             try await performClick(at: dest, button: button, count: count)
+
+        case .clickElementNamed(let query, let button, let count):
+            if let hit = await screenLocator.locate(query: query, latestFrame: latestFrame) {
+                let dest = screenPoint(from: hit.center)
+                try await smoothMove(to: dest, durationMs: speed.cursorMoveDurationMs)
+                try await performClick(at: dest, button: button, count: count)
+                outcome = ActionExecutionOutcome(
+                    feedbackMessage: "Clicked \"\(hit.label)\" via \(hit.source).",
+                    producedAnnotation: nil
+                )
+            } else {
+                outcome = ActionExecutionOutcome(
+                    feedbackMessage: "Could not locate \"\(query)\" on screen. Make sure Screen Recording & Accessibility permissions are granted.",
+                    producedAnnotation: nil
+                )
+            }
+
+        case .highlightElementNamed(let query, let colorHex):
+            if let hit = await screenLocator.locate(query: query, latestFrame: latestFrame) {
+                let box = ScreenAnnotation(
+                    kind: .highlightBox(
+                        x: hit.normalizedX,
+                        y: hit.normalizedY,
+                        width: hit.normalizedWidth,
+                        height: hit.normalizedHeight,
+                        label: hit.label
+                    ),
+                    colorHex: colorHex
+                )
+                outcome = ActionExecutionOutcome(
+                    feedbackMessage: "Located \"\(hit.label)\" via \(hit.source).",
+                    producedAnnotation: box
+                )
+            } else {
+                outcome = ActionExecutionOutcome(
+                    feedbackMessage: "Could not find \"\(query)\" on the current screen.",
+                    producedAnnotation: nil
+                )
+            }
 
         case .drag(let from, let to):
             let start = screenPoint(from: from)
@@ -52,6 +102,10 @@ final class MacOSInputExecutor {
         case .openApp(let name):
             try await openApplication(named: name)
 
+        case .systemCommand(let cmd):
+            let msg = try await executeSystemCommand(cmd)
+            outcome = ActionExecutionOutcome(feedbackMessage: msg, producedAnnotation: nil)
+
         case .wait(let ms):
             try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
 
@@ -62,7 +116,232 @@ final class MacOSInputExecutor {
         if action.isInputAction {
             try await Task.sleep(nanoseconds: UInt64(speed.postActionSettleMs) * 1_000_000)
         }
+        return outcome
     }
+
+    // MARK: - Full macOS System Control (100% Offline)
+
+    private func executeSystemCommand(_ command: MacSystemCommand) async throws -> String? {
+        switch command {
+        case .quitApp(let name):
+            if name.lowercased() == "skydive" {
+                NSApplication.shared.terminate(nil)
+                return nil
+            }
+            let running = NSWorkspace.shared.runningApplications.first {
+                ($0.localizedName ?? "").lowercased() == name.lowercased()
+            }
+            if let app = running {
+                app.terminate()
+                return "Quit \(name)."
+            }
+            _ = runAppleScript("tell application \"\(escapeAppleScript(name))\" to quit")
+            return "Sent quit to \(name)."
+
+        case .openURL(let urlString):
+            if let url = URL(string: urlString) {
+                NSWorkspace.shared.open(url)
+                return "Opened \(urlString)."
+            }
+            return "Invalid URL: \(urlString)"
+
+        case .openFolder(let path):
+            let expanded = (path as NSString).expandingTildeInPath
+            NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+            return "Opened \(path)."
+
+        case .setVolume(let percent):
+            let clamped = min(max(percent, 0), 100)
+            _ = runAppleScript("set volume output volume \(clamped)")
+            return "Volume set to \(clamped)%."
+
+        case .adjustVolume(let delta):
+            let script = """
+            set cur to output volume of (get volume settings)
+            set nextVol to cur + (\(delta))
+            if nextVol > 100 then set nextVol to 100
+            if nextVol < 0 then set nextVol to 0
+            set volume output volume nextVol
+            return nextVol
+            """
+            let res = runAppleScript(script)
+            return res.map { "Volume set to \($0)%." } ?? "Adjusted volume."
+
+        case .setMuted(let muted):
+            _ = runAppleScript("set volume output muted \(muted ? "true" : "false")")
+            return muted ? "Audio muted." : "Audio unmuted."
+
+        case .toggleDarkMode(let enable):
+            let expr = enable.map { $0 ? "true" : "false" } ?? "not dark mode"
+            _ = runAppleScript("tell application \"System Events\" to tell appearance preferences to set dark mode to \(expr)")
+            return "Updated macOS appearance."
+
+        case .mediaPlayPause:
+            postMediaKey(keyType: 16) // NX_KEYTYPE_PLAY
+            return "Toggled playback."
+
+        case .mediaNext:
+            postMediaKey(keyType: 17) // NX_KEYTYPE_NEXT
+            return "Skipped to next track."
+
+        case .mediaPrevious:
+            postMediaKey(keyType: 18) // NX_KEYTYPE_PREVIOUS
+            return "Returned to previous track."
+
+        case .windowSnapLeft:
+            resizeFrontmostWindow(region: .leftHalf)
+            return "Snapped window left."
+
+        case .windowSnapRight:
+            resizeFrontmostWindow(region: .rightHalf)
+            return "Snapped window right."
+
+        case .windowMaximize:
+            resizeFrontmostWindow(region: .full)
+            return "Maximized window."
+
+        case .windowMinimize:
+            postHotkey(keys: ["cmd", "m"])
+            return "Minimized window."
+
+        case .windowClose:
+            postHotkey(keys: ["cmd", "w"])
+            return "Closed window."
+
+        case .takeScreenshot:
+            let desktop = (NSHomeDirectory() as NSString).appendingPathComponent("Desktop")
+            let stamp = Int(Date().timeIntervalSince1970)
+            let path = (desktop as NSString).appendingPathComponent("Skydive-Screenshot-\(stamp).png")
+            _ = try await runProcess("/usr/sbin/screencapture", arguments: ["-x", path])
+            return "Saved screenshot to Desktop."
+
+        case .lockScreen:
+            postHotkey(keys: ["ctrl", "cmd", "q"])
+            return "Locked screen."
+
+        case .sleepMac:
+            _ = try await runProcess("/usr/bin/pmset", arguments: ["sleepnow"])
+            return "Putting Mac to sleep."
+
+        case .emptyTrash:
+            _ = runAppleScript("tell application \"Finder\" to empty trash")
+            return "Emptied Trash."
+
+        case .openSystemSettings(let pane):
+            let urlStr = pane.map { "x-apple.systempreferences:\($0)" } ?? "x-apple.systempreferences:"
+            if let url = URL(string: urlStr) {
+                NSWorkspace.shared.open(url)
+            }
+            return "Opened System Settings."
+
+        case .runShellCommand(let command):
+            let output = try await runProcess("/bin/zsh", arguments: ["-lc", command])
+            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return "Command completed."
+            }
+            return trimmed.count > 260 ? String(trimmed.prefix(260)) + "…" : trimmed
+        }
+    }
+
+    private enum WindowRegion {
+        case leftHalf, rightHalf, full
+    }
+
+    private func resizeFrontmostWindow(region: WindowRegion) {
+        guard AXIsProcessTrusted(),
+              let frontApp = NSWorkspace.shared.frontmostApplication,
+              let visible = NSScreen.main?.visibleFrame,
+              let full = NSScreen.main?.frame else {
+            return
+        }
+
+        let appElem = AXUIElementCreateApplication(frontApp.processIdentifier)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let window = winRef else {
+            return
+        }
+        let axWindow = window as! AXUIElement
+
+        // Convert AppKit bottom-left visibleFrame to Accessibility top-left coordinates
+        let topY = full.height - visible.maxY
+        let targetRect: CGRect
+        switch region {
+        case .leftHalf:
+            targetRect = CGRect(x: visible.minX, y: topY, width: visible.width / 2, height: visible.height)
+        case .rightHalf:
+            targetRect = CGRect(x: visible.minX + visible.width / 2, y: topY, width: visible.width / 2, height: visible.height)
+        case .full:
+            targetRect = CGRect(x: visible.minX, y: topY, width: visible.width, height: visible.height)
+        }
+
+        var origin = targetRect.origin
+        var size = targetRect.size
+        if let posVal = AXValueCreate(.cgPoint, &origin) {
+            AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+        }
+        if let sizeVal = AXValueCreate(.cgSize, &size) {
+            AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
+        }
+    }
+
+    private func postMediaKey(keyType: Int32) {
+        func post(down: Bool) {
+            let flags = NSEvent.ModifierFlags(rawValue: down ? 0xa00 : 0xb00)
+            let data1 = Int((keyType << 16) | ((down ? 0xa : 0xb) << 8))
+            if let event = NSEvent.otherEvent(
+                with: .systemDefined,
+                location: .zero,
+                modifierFlags: flags,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 8,
+                data1: data1,
+                data2: -1
+            )?.cgEvent {
+                event.setIntegerValueField(.eventSourceUserData, value: kSkydiveSyntheticEventTag)
+                event.post(tap: .cghidEventTap)
+            }
+        }
+        post(down: true)
+        post(down: false)
+    }
+
+    private func runAppleScript(_ source: String) -> String? {
+        var errorDict: NSDictionary?
+        guard let script = NSAppleScript(source: source) else { return nil }
+        let result = script.executeAndReturnError(&errorDict)
+        return result.stringValue
+    }
+
+    private func escapeAppleScript(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    private func runProcess(_ executable: String, arguments: [String]) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: executable)
+                proc.arguments = arguments
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = pipe
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    continuation.resume(returning: String(decoding: data, as: UTF8.self))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    // MARK: - Pointer & Keyboard Synthesis
 
     private func screenPoint(from normalized: NormalizedPoint) -> CGPoint {
         let bounds = CGDisplayBounds(CGMainDisplayID())
@@ -83,7 +362,6 @@ final class MacOSInputExecutor {
         for step in 1...steps {
             try Task.checkCancellation()
             let t = Double(step) / Double(steps)
-            // Ease-out cubic curve for natural cursor travel
             let eased = 1.0 - pow(1.0 - t, 3.0)
             let x = start.x + (destination.x - start.x) * eased
             let y = start.y + (destination.y - start.y) * eased
@@ -207,7 +485,6 @@ final class MacOSInputExecutor {
             return
         }
 
-        // Fallback via macOS `open -a`
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         process.arguments = ["-a", name]

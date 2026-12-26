@@ -12,8 +12,8 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "2"
     ARCHS: "arm64 x86_64"
     ONLY_ACTIVE_ARCH: NO
     ENABLE_HARDENED_RUNTIME: YES
@@ -34,6 +34,7 @@ targets:
       - sdk: ScreenCaptureKit.framework
       - sdk: AVFoundation.framework
       - sdk: Speech.framework
+      - sdk: Vision.framework
       - sdk: ApplicationServices.framework
       - sdk: Security.framework
     settings:

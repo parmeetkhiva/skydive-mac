@@ -8,7 +8,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var floatingController: FloatingWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        // Show in Dock + standard app menu so users can always ⌘Q or right-click Dock -> Quit
+        NSApp.setActivationPolicy(.regular)
 
         let controller = FloatingWindowController(coordinator: coordinator)
         self.floatingController = controller
@@ -18,6 +19,11 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         controller.show()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        floatingController?.show()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -39,16 +45,16 @@ struct SkydiveApp: App {
                 appDelegate.toggleHUD()
             }
 
-            Button(appDelegate.coordinator.session.isMicrophoneMuted ? "Start Voice Listening" : "Mute Microphone") {
+            Button(appDelegate.coordinator.session.isMicrophoneMuted ? "Start Offline Voice" : "Mute Microphone") {
                 appDelegate.coordinator.toggleMicrophone()
             }
 
             Divider()
 
-            Button("Mode: Act (Control Computer)") {
+            Button("Mode: Act (Control Mac Offline)") {
                 appDelegate.coordinator.setMode(.act)
             }
-            Button("Mode: Guide (Visual Overlay Only)") {
+            Button("Mode: Guide (Highlight Only)") {
                 appDelegate.coordinator.setMode(.guide)
             }
 
@@ -70,7 +76,7 @@ struct SkydiveApp: App {
             .keyboardShortcut(",", modifiers: .command)
 
             Button("Quit Skydive") {
-                NSApplication.shared.terminate(nil)
+                appDelegate.coordinator.quitApp()
             }
             .keyboardShortcut("q", modifiers: .command)
         }

@@ -10,13 +10,11 @@ public struct NormalizedPoint: Codable, Equatable, Sendable {
         self.y = min(max(y, 0.0), 1.0)
     }
 
-    /// Converts a virtual capture coordinate (e.g. 1280x720) to normalized display coordinates.
     public static func fromPixels(x: Double, y: Double, width: Double, height: Double) -> NormalizedPoint {
         guard width > 0, height > 0 else { return NormalizedPoint(x: 0, y: 0) }
         return NormalizedPoint(x: x / width, y: y / height)
     }
 
-    /// Maps normalized coordinates onto a physical display rectangle (top-left origin).
     public func toScreenPoint(screenOriginX: Double = 0, screenOriginY: Double = 0, screenWidth: Double, screenHeight: Double) -> (x: Double, y: Double) {
         (
             x: screenOriginX + x * screenWidth,
@@ -31,7 +29,60 @@ public enum MouseButton: String, Codable, Equatable, Sendable {
     case center
 }
 
-/// On-screen visual guidance annotations drawn on top of macOS windows (Skydive's guidance layer).
+/// Native macOS system-level operations executed 100% offline.
+public enum MacSystemCommand: Codable, Equatable, Sendable {
+    case quitApp(name: String)
+    case openURL(url: String)
+    case openFolder(path: String)
+    case setVolume(percent: Int)
+    case adjustVolume(deltaPercent: Int)
+    case setMuted(Bool)
+    case toggleDarkMode(enable: Bool?)
+    case mediaPlayPause
+    case mediaNext
+    case mediaPrevious
+    case windowSnapLeft
+    case windowSnapRight
+    case windowMaximize
+    case windowMinimize
+    case windowClose
+    case takeScreenshot
+    case lockScreen
+    case sleepMac
+    case emptyTrash
+    case openSystemSettings(pane: String?)
+    case runShellCommand(command: String)
+
+    public var summary: String {
+        switch self {
+        case .quitApp(let name): return "Quit \(name)"
+        case .openURL(let url): return "Open \(url)"
+        case .openFolder(let path): return "Open folder \(path)"
+        case .setVolume(let pct): return "Set volume to \(pct)%"
+        case .adjustVolume(let delta): return delta >= 0 ? "Volume up (+\(delta)%)" : "Volume down (\(delta)%)"
+        case .setMuted(let m): return m ? "Mute audio" : "Unmute audio"
+        case .toggleDarkMode(let enable):
+            if let enable { return enable ? "Enable Dark Mode" : "Enable Light Mode" }
+            return "Toggle Dark Mode"
+        case .mediaPlayPause: return "Play / Pause media"
+        case .mediaNext: return "Next track"
+        case .mediaPrevious: return "Previous track"
+        case .windowSnapLeft: return "Tile window left"
+        case .windowSnapRight: return "Tile window right"
+        case .windowMaximize: return "Maximize window"
+        case .windowMinimize: return "Minimize window"
+        case .windowClose: return "Close active window"
+        case .takeScreenshot: return "Take screenshot to Desktop"
+        case .lockScreen: return "Lock Mac screen"
+        case .sleepMac: return "Put Mac to sleep"
+        case .emptyTrash: return "Empty Trash"
+        case .openSystemSettings(let pane): return "Open System Settings\(pane.map { " (\($0))" } ?? "")"
+        case .runShellCommand(let cmd): return "Run command: \(cmd)"
+        }
+    }
+}
+
+/// On-screen visual guidance annotations drawn on top of macOS windows.
 public enum ScreenAnnotationKind: Codable, Equatable, Sendable {
     case pointer(at: NormalizedPoint, label: String?)
     case highlightBox(x: Double, y: Double, width: Double, height: Double, label: String?)
@@ -58,15 +109,20 @@ public struct ScreenAnnotation: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-/// Structured computer-use and on-screen guidance actions returned by the model.
+/// Structured computer-use, offline UI-target lookup, system control, and visual guidance actions.
 public enum ComputerAction: Codable, Equatable, Sendable {
     case moveMouse(point: NormalizedPoint)
     case click(point: NormalizedPoint, button: MouseButton, clickCount: Int, targetDescription: String?)
+    /// Offline semantic UI click: locates the target label via macOS Accessibility tree + on-device Vision OCR and clicks it.
+    case clickElementNamed(query: String, button: MouseButton, clickCount: Int)
+    /// Offline semantic visual pointer: locates the target label via Accessibility + Vision OCR and draws a pointer/highlight over it.
+    case highlightElementNamed(query: String, colorHex: String)
     case drag(from: NormalizedPoint, to: NormalizedPoint)
     case scroll(point: NormalizedPoint, deltaX: Int, deltaY: Int)
     case typeText(text: String, pressEnter: Bool)
     case hotkey(keys: [String], description: String?)
     case openApp(name: String)
+    case systemCommand(MacSystemCommand)
     case wait(milliseconds: Int)
     case annotate(ScreenAnnotation)
     case clearAnnotations
@@ -82,6 +138,11 @@ public enum ComputerAction: Codable, Equatable, Sendable {
                 return "\(clickWord) \"\(desc)\""
             }
             return String(format: "%@ at (%.0f%%, %.0f%%)", clickWord, p.x * 100, p.y * 100)
+        case .clickElementNamed(let query, let button, let count):
+            let clickWord = count == 2 ? "Double-click" : (button == .right ? "Right-click" : "Click")
+            return "\(clickWord) \"\(query)\" (AX/OCR)"
+        case .highlightElementNamed(let query, _):
+            return "Locate & highlight \"\(query)\""
         case .drag:
             return "Drag across screen"
         case .scroll(_, let dx, let dy):
@@ -94,6 +155,8 @@ public enum ComputerAction: Codable, Equatable, Sendable {
             return desc.map { "\($0) (\(combo))" } ?? "Shortcut \(combo)"
         case .openApp(let name):
             return "Open \(name)"
+        case .systemCommand(let cmd):
+            return cmd.summary
         case .wait(let ms):
             return "Wait \(ms)ms"
         case .annotate(let ann):
@@ -112,15 +175,15 @@ public enum ComputerAction: Codable, Equatable, Sendable {
 
     public var isInputAction: Bool {
         switch self {
-        case .moveMouse, .click, .drag, .scroll, .typeText, .hotkey, .openApp:
+        case .moveMouse, .click, .clickElementNamed, .drag, .scroll, .typeText, .hotkey, .openApp, .systemCommand:
             return true
-        case .wait, .annotate, .clearAnnotations, .reply:
+        case .highlightElementNamed, .wait, .annotate, .clearAnnotations, .reply:
             return false
         }
     }
 }
 
-/// Parses OpenAI / OpenAI-compatible JSON tool calls into strongly-typed `ComputerAction`s.
+/// Parses JSON tool calls from local VLM endpoints (Ollama / LM Studio / Skydive-Neo) into typed `ComputerAction`s.
 public enum ComputerActionParser {
     public static func parse(toolName: String, argumentsJSON: String, defaultColorHex: String = "#38BDF8") -> ComputerAction? {
         guard let data = argumentsJSON.data(using: .utf8),
@@ -138,7 +201,6 @@ public enum ComputerActionParser {
         func normPoint(xKey: String = "x", yKey: String = "y") -> NormalizedPoint {
             var x = num(xKey)
             var y = num(yKey)
-            // Automatically normalize 0...1000 or pixel coordinates if > 1.0
             if x > 1.0 || y > 1.0 {
                 let refW = num("screen_width", fallback: 1280)
                 let refH = num("screen_height", fallback: 720)
@@ -157,6 +219,12 @@ public enum ComputerActionParser {
             let count = Int(num("click_count", fallback: 1))
             let target = dict["target_description"] as? String
             return .click(point: normPoint(), button: button, clickCount: max(1, count), targetDescription: target)
+
+        case "click_element":
+            guard let query = dict["label"] as? String, !query.isEmpty else { return nil }
+            let button = MouseButton(rawValue: (dict["button"] as? String ?? "left").lowercased()) ?? .left
+            let count = Int(num("click_count", fallback: 1))
+            return .clickElementNamed(query: query, button: button, clickCount: max(1, count))
 
         case "drag":
             let from = normPoint(xKey: "from_x", yKey: "from_y")

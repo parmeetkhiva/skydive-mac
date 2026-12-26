@@ -3,7 +3,11 @@ import Combine
 import SwiftUI
 
 /// Borderless, floating glass NSPanel for the Skydive HUD bar.
+/// Handles ⌘Q (Quit) and ⌘W (Hide HUD) reliably even while floating.
 final class SkydiveHUDPanel: NSPanel {
+    var onQuitShortcut: () -> Void = {}
+    var onHideShortcut: () -> Void = {}
+
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -22,9 +26,26 @@ final class SkydiveHUDPanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command {
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            if key == "q" {
+                onQuitShortcut()
+                return true
+            }
+            if key == "w" {
+                onHideShortcut()
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
-/// Fullscreen transparent overlay window for Skydive's on-screen pointers, arrows, highlights, and dismissible notes.
+/// Fullscreen transparent overlay window for Skydive's on-screen pointers, arrows, highlights, and notes.
+/// Permanently click-through (`ignoresMouseEvents = true`) so it NEVER blocks clicks on desktop apps, Dock, or Menu Bar.
 final class AnnotationOverlayWindow: NSWindow {
     init(screenFrame: NSRect) {
         super.init(
@@ -33,7 +54,7 @@ final class AnnotationOverlayWindow: NSWindow {
             backing: .buffered,
             defer: false
         )
-        level = .statusBar
+        level = .floating
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -42,7 +63,7 @@ final class AnnotationOverlayWindow: NSWindow {
     }
 }
 
-/// Manages both floating windows (the bottom-center HUD pill and fullscreen guidance overlay).
+/// Manages both floating windows (the bottom-center HUD pill and fullscreen click-through guidance overlay).
 @MainActor
 final class FloatingWindowController {
     private let coordinator: SkydiveCoordinator
@@ -56,7 +77,7 @@ final class FloatingWindowController {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let fullFrame = NSScreen.main?.frame ?? screenFrame
 
-        let hudWidth: CGFloat = 680
+        let hudWidth: CGFloat = 720
         let hudHeight: CGFloat = 84
         let hudRect = NSRect(
             x: screenFrame.midX - hudWidth / 2,
@@ -66,6 +87,9 @@ final class FloatingWindowController {
         )
 
         self.hudPanel = SkydiveHUDPanel(contentRect: hudRect)
+        self.hudPanel.onQuitShortcut = { [weak coordinator] in
+            coordinator?.quitApp()
+        }
         self.hudPanel.contentView = NSHostingView(
             rootView: HUDView(coordinator: coordinator)
         )
@@ -74,6 +98,10 @@ final class FloatingWindowController {
         self.overlayWindow.contentView = NSHostingView(
             rootView: AnnotationOverlayView(coordinator: coordinator)
         )
+
+        self.hudPanel.onHideShortcut = { [weak self] in
+            self?.toggleHUD()
+        }
 
         bindWindowSizing()
     }
@@ -111,7 +139,7 @@ final class FloatingWindowController {
                 var targetHeight: CGFloat = 84
                 if hasConfirm { targetHeight += 126 }
                 if hasNotice { targetHeight += 54 }
-                if expanded { targetHeight += 210 }
+                if expanded { targetHeight += 220 }
 
                 var frame = self.hudPanel.frame
                 if abs(frame.size.height - targetHeight) > 2 {
@@ -119,12 +147,8 @@ final class FloatingWindowController {
                     self.hudPanel.setFrame(frame, display: true, animate: true)
                 }
 
-                // Allow clicking the X button on pinned notes while keeping pure pointers/arrows click-through
-                let hasNotes = session.annotations.contains {
-                    if case .note = $0.kind { return true }
-                    return false
-                }
-                self.overlayWindow.ignoresMouseEvents = !hasNotes
+                // Always keep fullscreen annotation overlay click-through so it never traps mouse input!
+                self.overlayWindow.ignoresMouseEvents = true
             }
             .store(in: &cancellables)
     }

@@ -22,13 +22,14 @@ final class SkydiveCoordinator: ObservableObject {
     private let screenCapture = ScreenCaptureService()
     private let inputExecutor = MacOSInputExecutor()
     private let oversightMonitor = GlobalOversightMonitor()
-    private let openAIPlanner = OpenAIVisionPlanner()
-    private let demoPlanner = DemoComputerUsePlanner()
+    private let offlinePlanner = OfflineMacCommandPlanner()
+    private let localVisionPlanner = LocalVisionAIPlanner()
 
     private var activeTask: Task<Void, Never>?
     private var isBootstrapped = false
+    var onHideHUDRequested: () -> Void = {}
 
-    private static let settingsStorageKey = "com.skydive.mac.settings.v1"
+    private static let settingsStorageKey = "com.skydive.mac.settings.v2"
 
     init() {
         let loadedSettings: SkydiveSettings
@@ -36,9 +37,7 @@ final class SkydiveCoordinator: ObservableObject {
            let decoded = try? JSONDecoder().decode(SkydiveSettings.self, from: data) {
             loadedSettings = decoded
         } else {
-            // Default to Demo mode if no API key exists yet so first launch works immediately.
-            let existingKey = KeychainStore.loadAPIKey()
-            loadedSettings = SkydiveSettings(provider: existingKey.isEmpty ? .demo : .openAI)
+            loadedSettings = SkydiveSettings(provider: .offlineNative)
         }
         self.settings = loadedSettings
         self.apiKey = KeychainStore.loadAPIKey()
@@ -48,6 +47,7 @@ final class SkydiveCoordinator: ObservableObject {
     func bootstrap(onToggleHUD: @escaping () -> Void) {
         guard !isBootstrapped else { return }
         isBootstrapped = true
+        onHideHUDRequested = onToggleHUD
 
         oversightMonitor.isAgentActingProvider = { [weak self] in
             self?.session.phase.isActing ?? false
@@ -63,17 +63,6 @@ final class SkydiveCoordinator: ObservableObject {
 
         audioService.onFinalTranscript = { [weak self] transcript in
             self?.submitUtterance(transcript, viaVoice: true)
-        }
-        audioService.onRealtimeToolCall = { [weak self] toolName, argsJSON in
-            guard let self else { return }
-            if let action = ComputerActionParser.parse(
-                toolName: toolName,
-                argumentsJSON: argsJSON,
-                defaultColorHex: self.settings.defaultAnnotationColorHex
-            ) {
-                self.session.enqueuePlannedActions([action])
-                self.runQueuedActions()
-            }
         }
         audioService.onVoiceBargeIn = { [weak self] in
             guard let self else { return }
@@ -95,6 +84,15 @@ final class SkydiveCoordinator: ObservableObject {
         Task { await screenCapture.stop() }
     }
 
+    func quitApp() {
+        shutdown()
+        NSApplication.shared.terminate(nil)
+    }
+
+    func hideHUD() {
+        onHideHUDRequested()
+    }
+
     func toggleMicrophone() {
         lastErrorMessage = nil
         permissions.refresh()
@@ -106,10 +104,10 @@ final class SkydiveCoordinator: ObservableObject {
             if !permissions.hasMicrophone {
                 permissions.requestMicrophone()
             }
-            if settings.provider != .openAI && !permissions.hasSpeechRecognition {
+            if !permissions.hasSpeechRecognition {
                 permissions.requestSpeechRecognition()
             }
-            audioService.startListening(settings: settings, apiKey: apiKey)
+            audioService.startListening(settings: settings)
             startScreenCaptureIfPermitted()
         } else {
             audioService.stopListening()
@@ -120,13 +118,16 @@ final class SkydiveCoordinator: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        // Allow quitting Skydive cleanly by voice or text
+        let lower = trimmed.lowercased()
+        if lower == "quit skydive" || lower == "close skydive" || lower == "exit skydive" {
+            quitApp()
+            return
+        }
+
         lastErrorMessage = nil
         activeTask?.cancel()
         audioService.stopSpeaking()
-
-        if !viaVoice && audioService.isRealtimeConnected {
-            audioService.sendTextIntoRealtimeSession(trimmed)
-        }
 
         session.submitUserUtterance(trimmed, viaVoice: viaVoice)
         guard session.phase == .thinking else { return }
@@ -142,9 +143,9 @@ final class SkydiveCoordinator: ObservableObject {
             guard let self else { return }
             do {
                 let frame = self.screenCapture.currentFrame()
-                let planner: any ComputerUsePlanner = (currentSettings.provider == .demo)
-                    ? self.demoPlanner
-                    : self.openAIPlanner
+                let planner: any ComputerUsePlanner = (currentSettings.provider == .offlineNative)
+                    ? self.offlinePlanner
+                    : self.localVisionPlanner
 
                 let actions = try await planner.planActions(
                     userRequest: trimmed,
@@ -190,14 +191,12 @@ final class SkydiveCoordinator: ObservableObject {
 
     func emergencyHalt(reason: String = "Halted (Esc ×2)") {
         activeTask?.cancel()
-        audioService.cancelRealtimeResponse()
         audioService.stopSpeaking()
         session.halt(reason: reason)
     }
 
     func yieldControlToHuman(reason: String) {
         activeTask?.cancel()
-        audioService.cancelRealtimeResponse()
         session.pauseForHumanInput(reason: reason)
     }
 
@@ -251,14 +250,38 @@ final class SkydiveCoordinator: ObservableObject {
         case .annotate, .clearAnnotations:
             break
         default:
-            if !permissions.hasAccessibility && settings.provider != .demo {
-                lastErrorMessage = "Accessibility permission required to control mouse & keyboard."
+            let needsAccessibility: Bool
+            switch action {
+            case .moveMouse, .click, .clickElementNamed, .drag, .scroll, .typeText, .hotkey:
+                needsAccessibility = true
+            default:
+                needsAccessibility = false
+            }
+
+            permissions.refresh()
+            if needsAccessibility && !permissions.hasAccessibility {
+                lastErrorMessage = "Grant Accessibility in System Settings to control mouse & keyboard."
                 permissions.requestAccessibility()
                 session.pauseForHumanInput(reason: "Grant Accessibility permission in System Settings")
                 return
             }
+
             do {
-                try await inputExecutor.execute(action, speed: settings.actionSpeed)
+                let frame = screenCapture.currentFrame()
+                let outcome = try await inputExecutor.execute(
+                    action,
+                    speed: settings.actionSpeed,
+                    latestFrame: frame
+                )
+                if let ann = outcome.producedAnnotation {
+                    session.annotations.append(ann)
+                }
+                if let msg = outcome.feedbackMessage, !msg.isEmpty {
+                    session.messages.append(SessionMessage(role: .assistant, text: msg))
+                    if settings.speakResponses {
+                        audioService.speak(msg)
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch {

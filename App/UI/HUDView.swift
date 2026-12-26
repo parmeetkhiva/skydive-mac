@@ -30,7 +30,7 @@ struct HUDView: View {
     }
 
     private var mainCapsuleBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 9) {
             // Live voice waveform / microphone mute toggle
             Button {
                 coordinator.toggleMicrophone()
@@ -42,18 +42,18 @@ struct HUDView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help(coordinator.session.isMicrophoneMuted ? "Unmute voice (click to talk)" : "Mute microphone")
+            .help(coordinator.session.isMicrophoneMuted ? "Start offline voice control" : "Mute microphone")
 
             // Unified voice + text input field
             VStack(alignment: .leading, spacing: 2) {
                 TextField(
                     coordinator.audioService.livePartialTranscript.isEmpty
-                        ? "Speak or type what you want done…"
+                        ? "Offline Mac Control — e.g. \"open Safari\", \"click Settings\", \"dark mode\"…"
                         : coordinator.audioService.livePartialTranscript,
                     text: $inputText
                 )
                 .textFieldStyle(.plain)
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(.white)
                 .onSubmit(sendTypedInput)
 
@@ -61,7 +61,7 @@ struct HUDView: View {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 6, height: 6)
-                    Text(coordinator.lastErrorMessage ?? coordinator.session.phase.statusLabel)
+                    Text(coordinator.lastErrorMessage ?? statusSubtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(coordinator.lastErrorMessage == nil ? Color.white.opacity(0.68) : Color.orange)
                         .lineLimit(1)
@@ -77,8 +77,8 @@ struct HUDView: View {
                 Text("Guide").tag(SkydiveMode.guide)
             }
             .pickerStyle(.segmented)
-            .frame(width: 108)
-            .help("Act executes actions; Guide draws visual pointers & notes on screen")
+            .frame(width: 102)
+            .help("Act controls your Mac; Guide highlights UI elements on screen")
 
             if !coordinator.session.annotations.isEmpty {
                 Button {
@@ -127,11 +127,11 @@ struct HUDView: View {
             } label: {
                 Image(systemName: coordinator.isDrawerExpanded ? "chevron.down" : "text.bubble")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .frame(width: 26, height: 26)
+                    .foregroundStyle(.white.opacity(0.78))
+                    .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .help("Toggle live activity & transcript")
+            .help("Toggle live activity & command help")
 
             Button {
                 NSApp.activate(ignoringOtherApps: true)
@@ -139,11 +139,36 @@ struct HUDView: View {
             } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .frame(width: 26, height: 26)
+                    .foregroundStyle(.white.opacity(0.78))
+                    .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .help("Skydive Settings (⌘,)")
+            .help("Settings (⌘,)")
+
+            Button {
+                coordinator.hideHUD()
+            } label: {
+                Image(systemName: "minus")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .frame(width: 22, height: 22)
+                    .background(Color.white.opacity(0.1), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Hide HUD (⌥Space to bring back)")
+
+            // Direct 1-click Quit button so the app is always easy to close
+            Button {
+                coordinator.quitApp()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 22, height: 22)
+                    .background(Color.red.opacity(0.75), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Quit Skydive (⌘Q)")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -152,7 +177,7 @@ struct HUDView: View {
                 .fill(.ultraThinMaterial)
                 .overlay(
                     Capsule()
-                        .fill(Color.black.opacity(0.56))
+                        .fill(Color.black.opacity(0.58))
                 )
                 .overlay(
                     Capsule()
@@ -167,6 +192,11 @@ struct HUDView: View {
                 )
         )
         .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
+    }
+
+    private var statusSubtitle: String {
+        let engineBadge = coordinator.settings.provider == .offlineNative ? "Offline" : "Local AI"
+        return "\(engineBadge) • \(coordinator.session.phase.statusLabel)"
     }
 
     private func confirmationBanner(_ pending: PendingConfirmation) -> some View {
@@ -244,11 +274,11 @@ struct HUDView: View {
     private var transcriptDrawer: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Live Session")
+                Text("Offline Mac Control Session")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.65))
+                    .foregroundStyle(.white.opacity(0.68))
                 Spacer()
-                Text("Esc ×2 to halt • Move mouse to take over")
+                Text("Esc ×2 halt • ⌘Q quit • Move mouse to take over")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.white.opacity(0.48))
             }
@@ -256,9 +286,9 @@ struct HUDView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if coordinator.session.messages.isEmpty {
-                        Text("Try speaking or typing: \"guide me\", \"pin a yellow note\", \"open Notes\", or \"delete file\".")
+                        Text("Works 100% offline. Try: \"open Safari then go to apple.com\", \"click Downloads\", \"volume 50%\", \"dark mode\", \"snap left\", \"take screenshot\", \"type Hello\", or \"empty trash\".")
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.5))
+                            .foregroundStyle(.white.opacity(0.58))
                             .padding(.vertical, 8)
                     } else {
                         ForEach(coordinator.session.messages.suffix(20)) { msg in
@@ -277,13 +307,13 @@ struct HUDView: View {
                     }
                 }
             }
-            .frame(height: 155)
+            .frame(height: 165)
         }
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 16)
                 .fill(.ultraThinMaterial)
-                .overlay(RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.68)))
+                .overlay(RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.72)))
                 .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
         )
     }
