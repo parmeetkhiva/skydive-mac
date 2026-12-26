@@ -1,6 +1,6 @@
 import Foundation
 
-/// Controls how fast the local planner / frame capture updates.
+/// Controls how fast the backing model thinks / captures frames.
 public enum ModelSpeed: String, CaseIterable, Codable, Sendable, Identifiable {
     case `default` = "default"
     case fastest = "fastest"
@@ -16,8 +16,8 @@ public enum ModelSpeed: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var subtitle: String {
         switch self {
-        case .default: return "Balanced capture cadence & lower CPU usage"
-        case .fastest: return "Lowest latency steering & faster frame refresh"
+        case .default: return "Higher reasoning accuracy for complex multi-step workflows"
+        case .fastest: return "Lowest latency steering & faster loop cadence"
         }
     }
 
@@ -56,24 +56,24 @@ public enum ActionSpeed: String, CaseIterable, Codable, Sendable, Identifiable {
     public var cursorMoveDurationMs: Int {
         switch self {
         case .deliberate: return 550
-        case .balanced: return 220
-        case .fast: return 70
+        case .balanced: return 200
+        case .fast: return 65
         }
     }
 
     public var keystrokeDelayMs: Int {
         switch self {
-        case .deliberate: return 55
-        case .balanced: return 18
-        case .fast: return 4
+        case .deliberate: return 50
+        case .balanced: return 14
+        case .fast: return 3
         }
     }
 
     public var postActionSettleMs: Int {
         switch self {
         case .deliberate: return 450
-        case .balanced: return 180
-        case .fast: return 60
+        case .balanced: return 200
+        case .fast: return 80
         }
     }
 }
@@ -93,25 +93,43 @@ public enum SkydiveMode: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
-/// 100% offline-first engine selector (no ChatGPT / cloud required).
+/// Engine selector: Google Gemini autonomous CUA, Offline Local Ollama Vision AI, or Built-in Offline Mac Engine.
 public enum BackendProvider: String, CaseIterable, Codable, Sendable, Identifiable {
-    case offlineNative = "offline_native"
+    case gemini = "gemini"
     case localOllama = "local_ollama"
-    case customLocalServer = "custom_local"
+    case offlineNative = "offline_native"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .offlineNative: return "Offline Built-in Mac Engine (No Internet, Zero Setup)"
-        case .localOllama: return "Offline Local Vision AI (Ollama / LM Studio on localhost)"
-        case .customLocalServer: return "Custom Local / Self-Hosted VLM Endpoint"
+        case .gemini: return "Google Gemini (Autonomous Multi-Step Mouse & Keyboard Agent)"
+        case .localOllama: return "Offline Local Vision AI (Ollama / LM Studio — Multi-Step Offline)"
+        case .offlineNative: return "Offline Built-in Mac Engine (Instant Commands, Zero AI Setup)"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .gemini: return "Gemini"
+        case .localOllama: return "Local AI"
+        case .offlineNative: return "Offline"
+        }
+    }
+
+    /// Whether this provider supports the autonomous multi-step Observe -> Plan -> Act -> Re-observe loop.
+    public var supportsAutonomousLoop: Bool {
+        switch self {
+        case .gemini, .localOllama: return true
+        case .offlineNative: return false
         }
     }
 }
 
 public struct SkydiveSettings: Codable, Equatable, Sendable {
     public var provider: BackendProvider
+    public var geminiModelDefault: String
+    public var geminiModelFastest: String
     public var localServerBaseURL: String
     public var localVisionModelDefault: String
     public var localVisionModelFastest: String
@@ -120,13 +138,16 @@ public struct SkydiveSettings: Codable, Equatable, Sendable {
     public var defaultMode: SkydiveMode
     public var customInstructions: String
     public var requireConfirmationForDestructiveActions: Bool
+    public var maxAutonomousStepsPerTask: Int
     public var autoPauseStepThreshold: Int
     public var speakResponses: Bool
     public var preferOnDeviceSpeech: Bool
     public var defaultAnnotationColorHex: String
 
     public init(
-        provider: BackendProvider = .offlineNative,
+        provider: BackendProvider = .gemini,
+        geminiModelDefault: String = "gemini-3.8-flash",
+        geminiModelFastest: String = "gemini-3.5-flash-lite",
         localServerBaseURL: String = "http://127.0.0.1:11434/v1",
         localVisionModelDefault: String = "qwen2.5vl:7b",
         localVisionModelFastest: String = "qwen2.5vl:3b",
@@ -135,12 +156,15 @@ public struct SkydiveSettings: Codable, Equatable, Sendable {
         defaultMode: SkydiveMode = .act,
         customInstructions: String = "",
         requireConfirmationForDestructiveActions: Bool = true,
+        maxAutonomousStepsPerTask: Int = 18,
         autoPauseStepThreshold: Int = 25,
         speakResponses: Bool = false,
         preferOnDeviceSpeech: Bool = true,
         defaultAnnotationColorHex: String = "#38BDF8"
     ) {
         self.provider = provider
+        self.geminiModelDefault = geminiModelDefault
+        self.geminiModelFastest = geminiModelFastest
         self.localServerBaseURL = localServerBaseURL
         self.localVisionModelDefault = localVisionModelDefault
         self.localVisionModelFastest = localVisionModelFastest
@@ -149,10 +173,18 @@ public struct SkydiveSettings: Codable, Equatable, Sendable {
         self.defaultMode = defaultMode
         self.customInstructions = customInstructions
         self.requireConfirmationForDestructiveActions = requireConfirmationForDestructiveActions
+        self.maxAutonomousStepsPerTask = maxAutonomousStepsPerTask
         self.autoPauseStepThreshold = autoPauseStepThreshold
         self.speakResponses = speakResponses
         self.preferOnDeviceSpeech = preferOnDeviceSpeech
         self.defaultAnnotationColorHex = defaultAnnotationColorHex
+    }
+
+    public var activeGeminiModel: String {
+        switch modelSpeed {
+        case .default: return geminiModelDefault
+        case .fastest: return geminiModelFastest
+        }
     }
 
     public var activeLocalModel: String {

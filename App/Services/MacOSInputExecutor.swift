@@ -109,7 +109,7 @@ final class MacOSInputExecutor {
         case .wait(let ms):
             try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
 
-        case .annotate, .clearAnnotations, .reply:
+        case .annotate, .clearAnnotations, .reply, .taskComplete, .askUser:
             break
         }
 
@@ -117,6 +117,10 @@ final class MacOSInputExecutor {
             try await Task.sleep(nanoseconds: UInt64(speed.postActionSettleMs) * 1_000_000)
         }
         return outcome
+    }
+
+    func captureDesktopUIContext() -> DesktopUIContext {
+        screenLocator.captureDesktopUIContext()
     }
 
     // MARK: - Full macOS System Control (100% Offline)
@@ -420,17 +424,29 @@ final class MacOSInputExecutor {
 
     private func typeUnicodeString(_ text: String, keyDelayMs: Int) async throws {
         let sleepNs = UInt64(max(keyDelayMs, 2)) * 1_000_000
-        for scalar in text.utf16 {
+        for char in text {
             try Task.checkCancellation()
-            var codeUnit = scalar
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-                down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &codeUnit)
-                up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &codeUnit)
-                down.setIntegerValueField(.eventSourceUserData, value: kSkydiveSyntheticEventTag)
-                up.setIntegerValueField(.eventSourceUserData, value: kSkydiveSyntheticEventTag)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+            if char == "\n" {
+                postKey(keyCode: 36, flags: [])
+                try await Task.sleep(nanoseconds: sleepNs)
+                continue
+            }
+            if char == "\t" {
+                postKey(keyCode: 48, flags: [])
+                try await Task.sleep(nanoseconds: sleepNs)
+                continue
+            }
+            for scalar in String(char).utf16 {
+                var codeUnit = scalar
+                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                    down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &codeUnit)
+                    up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &codeUnit)
+                    down.setIntegerValueField(.eventSourceUserData, value: kSkydiveSyntheticEventTag)
+                    up.setIntegerValueField(.eventSourceUserData, value: kSkydiveSyntheticEventTag)
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
             }
             try await Task.sleep(nanoseconds: sleepNs)
         }
@@ -499,6 +515,9 @@ final class MacOSInputExecutor {
         "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43,
         "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
         "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+        "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+        "home": 115, "pageup": 116, "forwarddelete": 117, "end": 119, "pagedown": 121,
         "left": 123, "right": 124, "down": 125, "up": 126
     ]
 }

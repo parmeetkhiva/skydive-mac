@@ -231,6 +231,12 @@ public struct SkydiveSessionState: Equatable, Sendable {
         case .reply(let text, _):
             messages.append(SessionMessage(role: .assistant, text: text))
             phase = isMicrophoneMuted ? .idle : .listening
+        case .taskComplete(let summary):
+            messages.append(SessionMessage(role: .assistant, text: summary))
+            phase = isMicrophoneMuted ? .idle : .listening
+        case .askUser(let question):
+            messages.append(SessionMessage(role: .assistant, text: question))
+            phase = .pausedByUser(reason: question)
         default:
             phase = .acting(summary: action.summary)
             messages.append(SessionMessage(role: .action, text: action.summary))

@@ -15,10 +15,94 @@ struct LocatedScreenTarget: Sendable {
     let source: String
 }
 
-/// 100% offline on-screen element finder combining:
+/// 100% offline on-screen element finder & live Accessibility UI snapshot builder combining:
 /// 1. Live macOS Accessibility UI Tree (`AXUIElement`) of the frontmost app
 /// 2. On-device Apple Vision OCR (`VNRecognizeTextRequest`) on the live desktop frame
 final class OfflineScreenLocator: Sendable {
+    private static let interactiveRoles: Set<String> = [
+        "AXButton", "AXTextField", "AXTextArea", "AXPopUpButton", "AXCheckBox",
+        "AXMenuItem", "AXMenuButton", "AXTabButton", "AXRadioButton", "AXLink",
+        "AXComboBox", "AXSearchField", "AXToolbarButton", "AXStaticText"
+    ]
+
+    /// Extracts the frontmost app name, window title, and up to 40 visible interactive UI elements
+    /// with normalized coordinates so Gemini / Local Vision AI can click with pixel precision.
+    func captureDesktopUIContext() -> DesktopUIContext {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return DesktopUIContext(frontmostAppName: "Desktop")
+        }
+        let appName = frontApp.localizedName ?? "Unknown App"
+        guard AXIsProcessTrusted() else {
+            return DesktopUIContext(frontmostAppName: appName)
+        }
+
+        let screenBounds = CGDisplayBounds(CGMainDisplayID())
+        guard screenBounds.width > 0, screenBounds.height > 0 else {
+            return DesktopUIContext(frontmostAppName: appName)
+        }
+
+        let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
+        var winRef: CFTypeRef?
+        var windowTitle = ""
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+           let win = winRef {
+            windowTitle = copyStringAttribute(win as! AXUIElement, kAXTitleAttribute as CFString) ?? ""
+        }
+
+        var elements: [DesktopUIContext.ElementSummary] = []
+        var seenLabels = Set<String>()
+        var queue: [AXUIElement] = [appElement]
+        var visited = 0
+
+        while !queue.isEmpty && visited < 320 && elements.count < 40 {
+            let elem = queue.removeFirst()
+            visited += 1
+
+            let role = copyStringAttribute(elem, kAXRoleAttribute as CFString) ?? ""
+            if Self.interactiveRoles.contains(role),
+               let rect = copyFrame(elem),
+               rect.width >= 6, rect.height >= 6,
+               rect.origin.x >= screenBounds.minX - 20,
+               rect.origin.y >= screenBounds.minY - 20 {
+                let rawLabel = [
+                    copyStringAttribute(elem, kAXTitleAttribute as CFString),
+                    copyStringAttribute(elem, kAXDescriptionAttribute as CFString),
+                    copyStringAttribute(elem, kAXPlaceholderValueAttribute as CFString),
+                    copyStringAttribute(elem, kAXHelpAttribute as CFString)
+                ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+
+                if let label = rawLabel {
+                    let cleanLabel = label.count > 44 ? String(label.prefix(44)) + "…" : label
+                    let cx = Double((rect.midX - screenBounds.origin.x) / screenBounds.width)
+                    let cy = Double((rect.midY - screenBounds.origin.y) / screenBounds.height)
+                    let dedupKey = "\(role)|\(cleanLabel)|\(Int(cx * 20))|\(Int(cy * 20))"
+                    if !seenLabels.contains(dedupKey) {
+                        seenLabels.insert(dedupKey)
+                        elements.append(
+                            DesktopUIContext.ElementSummary(
+                                role: role,
+                                label: cleanLabel,
+                                center: SkydiveCore.NormalizedPoint(x: cx, y: cy)
+                            )
+                        )
+                    }
+                }
+            }
+
+            if let children = copyChildren(elem) {
+                queue.append(contentsOf: children.prefix(35))
+            }
+        }
+
+        return DesktopUIContext(
+            frontmostAppName: appName,
+            windowTitle: windowTitle,
+            visibleElements: elements
+        )
+    }
+
     func locate(query: String, latestFrame: ScreenFrame?) async -> LocatedScreenTarget? {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return nil }

@@ -5,7 +5,8 @@ import Foundation
 import ScreenCaptureKit
 import SkydiveCore
 
-/// Continuously captures the active macOS desktop via ScreenCaptureKit while excluding Skydive's own HUD/overlays.
+/// Captures the active macOS desktop via ScreenCaptureKit (continuous SCStream + instant SCScreenshotManager)
+/// while always excluding Skydive's own HUD and overlay windows.
 final class ScreenCaptureService: NSObject, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.skydive.screencapture", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -19,30 +20,7 @@ final class ScreenCaptureService: NSObject, @unchecked Sendable {
 
     func start(frameIntervalMs: Int) async throws {
         guard !isRunning else { return }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else {
-            return
-        }
-
-        // Exclude Skydive's own HUD & annotation windows so the vision model sees the clean desktop.
-        let ownBundleId = Bundle.main.bundleIdentifier
-        let ownWindows = content.windows.filter { win in
-            win.owningApplication?.bundleIdentifier == ownBundleId
-        }
-
-        let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
-        let config = SCStreamConfiguration()
-        let aspect = Double(display.width) / max(Double(display.height), 1.0)
-        captureWidth = 1280
-        captureHeight = max(360, Int((1280.0 / aspect).rounded()))
-
-        config.width = captureWidth
-        config.height = captureHeight
-        config.minimumFrameInterval = CMTime(value: Int64(max(frameIntervalMs, 100)), timescale: 1000)
-        config.queueDepth = 3
-        config.showsCursor = true
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-
+        let (filter, config) = try await makeFilterAndConfig(frameIntervalMs: frameIntervalMs)
         let scStream = SCStream(filter: filter, configuration: config, delegate: nil)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await scStream.startCapture()
@@ -63,6 +41,53 @@ final class ScreenCaptureService: NSObject, @unchecked Sendable {
         defer { frameLock.unlock() }
         return latestFrame
     }
+
+    /// Captures a guaranteed up-to-the-millisecond desktop screenshot (excluding Skydive's HUD)
+    /// for each step of the autonomous Observe -> Plan -> Act -> Re-observe loop.
+    func captureFreshFrame() async -> ScreenFrame? {
+        do {
+            let (filter, config) = try await makeFilterAndConfig(frameIntervalMs: 250)
+            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) else {
+                return currentFrame()
+            }
+            let frame = ScreenFrame(jpegData: jpeg, width: cgImage.width, height: cgImage.height)
+            frameLock.lock()
+            latestFrame = frame
+            frameLock.unlock()
+            return frame
+        } catch {
+            return currentFrame()
+        }
+    }
+
+    private func makeFilterAndConfig(frameIntervalMs: Int) async throws -> (SCContentFilter, SCStreamConfiguration) {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else {
+            throw NSError(domain: "SkydiveScreenCapture", code: 1, userInfo: [NSLocalizedDescriptionKey: "No active display found."])
+        }
+
+        let ownBundleId = Bundle.main.bundleIdentifier
+        let ownWindows = content.windows.filter { win in
+            win.owningApplication?.bundleIdentifier == ownBundleId
+        }
+
+        let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+        let config = SCStreamConfiguration()
+        let aspect = Double(display.width) / max(Double(display.height), 1.0)
+        captureWidth = 1280
+        captureHeight = max(360, Int((1280.0 / aspect).rounded()))
+
+        config.width = captureWidth
+        config.height = captureHeight
+        config.minimumFrameInterval = CMTime(value: Int64(max(frameIntervalMs, 100)), timescale: 1000)
+        config.queueDepth = 3
+        config.showsCursor = true
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+
+        return (filter, config)
+    }
 }
 
 extension ScreenCaptureService: SCStreamOutput {
@@ -79,7 +104,7 @@ extension ScreenCaptureService: SCStreamOutput {
         }
 
         let rep = NSBitmapImageRep(cgImage: cgImage)
-        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) else {
+        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.75]) else {
             return
         }
 

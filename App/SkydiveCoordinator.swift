@@ -15,6 +15,8 @@ final class SkydiveCoordinator: ObservableObject {
     @Published var isHUDVisible: Bool = true
     @Published var isDrawerExpanded: Bool = false
     @Published var lastErrorMessage: String? = nil
+    @Published var activeAutonomousStep: Int = 0
+    @Published var activeAutonomousMaxSteps: Int = 0
 
     let permissions = PermissionsManager()
     let audioService = RealtimeAudioService()
@@ -22,25 +24,30 @@ final class SkydiveCoordinator: ObservableObject {
     private let screenCapture = ScreenCaptureService()
     private let inputExecutor = MacOSInputExecutor()
     private let oversightMonitor = GlobalOversightMonitor()
-    private let offlinePlanner = OfflineMacCommandPlanner()
+    private let geminiPlanner = GeminiComputerUsePlanner()
     private let localVisionPlanner = LocalVisionAIPlanner()
+    private let offlinePlanner = OfflineMacCommandPlanner()
 
     private var activeTask: Task<Void, Never>?
+    private var activeGoal: String? = nil
+    private var completedStepLogs: [String] = []
     private var isBootstrapped = false
     var onHideHUDRequested: () -> Void = {}
 
-    private static let settingsStorageKey = "com.skydive.mac.settings.v2"
+    private static let settingsStorageKey = "com.skydive.mac.settings.v3"
 
     init() {
+        let existingKey = KeychainStore.loadAPIKey()
         let loadedSettings: SkydiveSettings
         if let data = UserDefaults.standard.data(forKey: Self.settingsStorageKey),
            let decoded = try? JSONDecoder().decode(SkydiveSettings.self, from: data) {
             loadedSettings = decoded
         } else {
-            loadedSettings = SkydiveSettings(provider: .offlineNative)
+            // Default to Gemini when a key is saved, otherwise Offline Built-in Mac Engine until user selects Gemini/Ollama
+            loadedSettings = SkydiveSettings(provider: existingKey.isEmpty ? .offlineNative : .gemini)
         }
         self.settings = loadedSettings
-        self.apiKey = KeychainStore.loadAPIKey()
+        self.apiKey = existingKey
         self.session = SkydiveSessionState(mode: loadedSettings.defaultMode)
     }
 
@@ -118,10 +125,17 @@ final class SkydiveCoordinator: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        // Allow quitting Skydive cleanly by voice or text
         let lower = trimmed.lowercased()
         if lower == "quit skydive" || lower == "close skydive" || lower == "exit skydive" {
             quitApp()
+            return
+        }
+
+        // Allow saying "continue" to resume an autonomous task paused at maxSteps or usage notice
+        if (lower == "continue" || lower == "resume" || lower == "keep going"), let goal = activeGoal {
+            lastErrorMessage = nil
+            session.usageNoticeMessage = nil
+            startAutonomousLoop(goal: goal, startingStep: max(1, activeAutonomousStep + 1))
             return
         }
 
@@ -130,42 +144,25 @@ final class SkydiveCoordinator: ObservableObject {
         audioService.stopSpeaking()
 
         session.submitUserUtterance(trimmed, viaVoice: viaVoice)
-        guard session.phase == .thinking else { return }
+        guard session.phase == .thinking else {
+            clearAutonomousGoalState()
+            return
+        }
 
         startScreenCaptureIfPermitted()
 
-        let currentHistory = session.messages
-        let currentMode = session.mode
-        let currentSettings = settings
-        let currentKey = apiKey
+        let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if settings.provider == .gemini && !hasKey {
+            // Fall back smoothly to offline engine if user selected Gemini but hasn't added a key yet
+            runSingleShotOffline(goal: trimmed, showGeminiHint: true)
+            return
+        }
 
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let frame = self.screenCapture.currentFrame()
-                let planner: any ComputerUsePlanner = (currentSettings.provider == .offlineNative)
-                    ? self.offlinePlanner
-                    : self.localVisionPlanner
-
-                let actions = try await planner.planActions(
-                    userRequest: trimmed,
-                    history: currentHistory,
-                    latestFrame: frame,
-                    mode: currentMode,
-                    settings: currentSettings,
-                    apiKey: currentKey
-                )
-
-                try Task.checkCancellation()
-                self.session.enqueuePlannedActions(actions)
-                self.runQueuedActions()
-            } catch is CancellationError {
-                return
-            } catch {
-                self.lastErrorMessage = error.localizedDescription
-                self.session.messages.append(SessionMessage(role: .system, text: error.localizedDescription))
-                self.session.phase = self.session.isMicrophoneMuted ? .idle : .listening
-            }
+        if settings.provider.supportsAutonomousLoop {
+            completedStepLogs.removeAll()
+            startAutonomousLoop(goal: trimmed, startingStep: 1)
+        } else {
+            runSingleShotOffline(goal: trimmed, showGeminiHint: false)
         }
     }
 
@@ -174,29 +171,48 @@ final class SkydiveCoordinator: ObservableObject {
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             guard let self else { return }
-            await self.executeSingleAction(approved)
-            self.runQueuedActions()
+            let didStop = await self.executeSingleAction(approved)
+            guard !didStop, !Task.isCancelled else { return }
+
+            let pausedOrEnded = await self.drainPendingQueue()
+            guard !pausedOrEnded, !Task.isCancelled else { return }
+
+            if let goal = self.activeGoal, self.settings.provider.supportsAutonomousLoop {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
+                await self.executeAutonomousSteps(goal: goal, startingStep: self.activeAutonomousStep + 1)
+            }
         }
     }
 
     func rejectPendingAction() {
         activeTask?.cancel()
+        clearAutonomousGoalState()
         session.rejectPendingConfirmation()
     }
 
     func resumeAfterUsagePause() {
         session.usageNoticeMessage = nil
-        runQueuedActions()
+        if let goal = activeGoal, settings.provider.supportsAutonomousLoop {
+            startAutonomousLoop(goal: goal, startingStep: max(1, activeAutonomousStep))
+        } else {
+            activeTask?.cancel()
+            activeTask = Task { [weak self] in
+                _ = await self?.drainPendingQueue()
+            }
+        }
     }
 
     func emergencyHalt(reason: String = "Halted (Esc ×2)") {
         activeTask?.cancel()
+        clearAutonomousGoalState()
         audioService.stopSpeaking()
         session.halt(reason: reason)
     }
 
     func yieldControlToHuman(reason: String) {
         activeTask?.cancel()
+        audioService.stopSpeaking()
         session.pauseForHumanInput(reason: reason)
     }
 
@@ -210,6 +226,7 @@ final class SkydiveCoordinator: ObservableObject {
 
     func resetMemory() {
         activeTask?.cancel()
+        clearAutonomousGoalState()
         session.resetMemory()
         lastErrorMessage = nil
     }
@@ -219,36 +236,182 @@ final class SkydiveCoordinator: ObservableObject {
         settings.defaultMode = mode
     }
 
-    // MARK: - Execution Loop
+    // MARK: - Autonomous Multi-Step Observe -> Plan -> Act -> Re-observe Loop
 
-    private func runQueuedActions() {
+    private func startAutonomousLoop(goal: String, startingStep: Int) {
         activeTask?.cancel()
+        activeGoal = goal
+        activeAutonomousMaxSteps = max(1, settings.maxAutonomousStepsPerTask)
         activeTask = Task { [weak self] in
-            guard let self else { return }
-            let policy = DestructiveActionPolicy(
-                enabled: self.settings.requireConfirmationForDestructiveActions
+            await self?.executeAutonomousSteps(goal: goal, startingStep: startingStep)
+        }
+    }
+
+    private func executeAutonomousSteps(goal: String, startingStep: Int) async {
+        let maxSteps = max(startingStep, settings.maxAutonomousStepsPerTask)
+        activeAutonomousMaxSteps = maxSteps
+
+        for step in startingStep...maxSteps {
+            if Task.isCancelled { return }
+
+            activeAutonomousStep = step
+            session.phase = .thinking
+
+            // 1. Observe: capture fresh desktop screenshot (excluding Skydive HUD) + live macOS Accessibility UI map
+            permissions.refresh()
+            if !permissions.hasScreenRecording {
+                lastErrorMessage = "Grant Screen Recording in Settings (⌘,) so \(settings.provider.shortBadge) can see your screen."
+                permissions.requestScreenRecording()
+                session.pauseForHumanInput(reason: "Grant Screen Recording permission")
+                return
+            }
+
+            let freshFrame = await screenCapture.captureFreshFrame()
+            let uiContext = inputExecutor.captureDesktopUIContext()
+
+            // 2. Plan: ask Google Gemini or Local Ollama Vision AI for next 1-3 actions
+            let input = AgentStepInput(
+                goal: goal,
+                stepNumber: step,
+                maxSteps: maxSteps,
+                completedStepLogs: completedStepLogs,
+                history: session.messages,
+                latestFrame: freshFrame,
+                uiContext: uiContext,
+                mode: session.mode,
+                settings: settings,
+                apiKey: apiKey
             )
 
-            while !Task.isCancelled {
-                guard let nextAction = self.session.prepareNextAction(
-                    policy: policy,
-                    autoPauseThreshold: self.settings.autoPauseStepThreshold
-                ) else {
-                    break
+            let plannedActions: [ComputerAction]
+            do {
+                let planner: any ComputerUsePlanner = (settings.provider == .gemini)
+                    ? geminiPlanner
+                    : localVisionPlanner
+                plannedActions = try await planner.planNextStep(input)
+            } catch is CancellationError {
+                return
+            } catch {
+                lastErrorMessage = error.localizedDescription
+                session.messages.append(SessionMessage(role: .system, text: error.localizedDescription))
+                session.phase = session.isMicrophoneMuted ? .idle : .listening
+                clearAutonomousGoalState()
+                return
+            }
+
+            if Task.isCancelled { return }
+
+            guard !plannedActions.isEmpty else {
+                clearAutonomousGoalState()
+                session.phase = session.isMicrophoneMuted ? .idle : .listening
+                return
+            }
+
+            // 3. Act: execute queued actions with safety guardrails
+            session.enqueuePlannedActions(plannedActions)
+            let stoppedOrPaused = await drainPendingQueue()
+            if stoppedOrPaused || Task.isCancelled {
+                return
+            }
+
+            // 4. Re-observe settle delay before capturing next frame
+            let settleMs: UInt64 = settings.modelSpeed == .fastest ? 260 : 480
+            try? await Task.sleep(nanoseconds: settleMs * 1_000_000)
+        }
+
+        // Reached max steps cleanly without looping forever
+        session.phase = .pausedByUser(reason: "Paused after \(maxSteps) steps — say \"continue\" to keep going")
+        session.messages.append(SessionMessage(role: .system, text: "Paused after \(maxSteps) autonomous steps. Type or say \"continue\" to run more steps."))
+    }
+
+    private func runSingleShotOffline(goal: String, showGeminiHint: Bool) {
+        activeTask?.cancel()
+        clearAutonomousGoalState()
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            let frame = await self.screenCapture.captureFreshFrame()
+            let input = AgentStepInput(
+                goal: goal,
+                stepNumber: 1,
+                maxSteps: 1,
+                history: self.session.messages,
+                latestFrame: frame,
+                uiContext: self.inputExecutor.captureDesktopUIContext(),
+                mode: self.session.mode,
+                settings: self.settings,
+                apiKey: nil
+            )
+            do {
+                let actions = try await self.offlinePlanner.planNextStep(input)
+                try Task.checkCancellation()
+                if showGeminiHint {
+                    self.lastErrorMessage = "Add your Gemini API key in Settings (⌘,) for complex multi-step tasks (ran offline fallback)."
                 }
-                await self.executeSingleAction(nextAction)
+                self.session.enqueuePlannedActions(actions)
+                _ = await self.drainPendingQueue()
+            } catch is CancellationError {
+                return
+            } catch {
+                self.lastErrorMessage = error.localizedDescription
+                self.session.phase = self.session.isMicrophoneMuted ? .idle : .listening
             }
         }
     }
 
-    private func executeSingleAction(_ action: ComputerAction) async {
+    /// Executes pending actions. Returns `true` if the autonomous loop should stop or pause
+    /// (confirmation requested, usage checkpoint, `taskComplete`, `askUser`, or missing permission).
+    private func drainPendingQueue() async -> Bool {
+        let policy = DestructiveActionPolicy(
+            enabled: settings.requireConfirmationForDestructiveActions
+        )
+
+        while !Task.isCancelled {
+            guard let nextAction = session.prepareNextAction(
+                policy: policy,
+                autoPauseThreshold: settings.autoPauseStepThreshold
+            ) else {
+                // Check if paused for confirmation or usage notice
+                if case .awaitingConfirmation = session.phase { return true }
+                if case .pausedByUser = session.phase { return true }
+                return false
+            }
+
+            let stopped = await executeSingleAction(nextAction)
+            if stopped { return true }
+
+            if nextAction.terminatesAutonomousLoop {
+                clearAutonomousGoalState()
+                return true
+            }
+        }
+        return true
+    }
+
+    /// Returns `true` if execution was interrupted (e.g. missing Accessibility permission).
+    private func executeSingleAction(_ action: ComputerAction) async -> Bool {
         switch action {
         case .reply(let text, let speak):
             if speak || settings.speakResponses {
                 audioService.speak(text)
             }
+            return false
+
+        case .taskComplete(let summary):
+            if settings.speakResponses {
+                audioService.speak(summary)
+            }
+            return false
+
+        case .askUser(let question):
+            if settings.speakResponses {
+                audioService.speak(question)
+            }
+            return false
+
         case .annotate, .clearAnnotations:
-            break
+            completedStepLogs.append(action.summary)
+            return false
+
         default:
             let needsAccessibility: Bool
             switch action {
@@ -263,7 +426,7 @@ final class SkydiveCoordinator: ObservableObject {
                 lastErrorMessage = "Grant Accessibility in System Settings to control mouse & keyboard."
                 permissions.requestAccessibility()
                 session.pauseForHumanInput(reason: "Grant Accessibility permission in System Settings")
-                return
+                return true
             }
 
             do {
@@ -277,17 +440,29 @@ final class SkydiveCoordinator: ObservableObject {
                     session.annotations.append(ann)
                 }
                 if let msg = outcome.feedbackMessage, !msg.isEmpty {
+                    completedStepLogs.append("\(action.summary) -> \(msg)")
                     session.messages.append(SessionMessage(role: .assistant, text: msg))
                     if settings.speakResponses {
                         audioService.speak(msg)
                     }
+                } else {
+                    completedStepLogs.append(action.summary)
                 }
+                return false
             } catch is CancellationError {
-                return
+                return true
             } catch {
                 lastErrorMessage = error.localizedDescription
+                completedStepLogs.append("\(action.summary) FAILED: \(error.localizedDescription)")
+                return false
             }
         }
+    }
+
+    private func clearAutonomousGoalState() {
+        activeGoal = nil
+        activeAutonomousStep = 0
+        activeAutonomousMaxSteps = 0
     }
 
     private func startScreenCaptureIfPermitted() {

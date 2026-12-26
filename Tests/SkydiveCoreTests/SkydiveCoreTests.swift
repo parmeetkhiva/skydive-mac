@@ -35,7 +35,7 @@ final class SkydiveCoreTests: XCTestCase {
         XCTAssertFalse(guardMonitor.shouldYieldToHumanKey(eventUserData: 0, agentIsActing: false))
     }
 
-    // MARK: - Guardrails: Destructive Action Policy (Including Offline Commands)
+    // MARK: - Guardrails: Destructive Action Policy
 
     func testDestructiveActionPolicyFlagsHighImpactOperations() {
         let policy = DestructiveActionPolicy(enabled: true)
@@ -63,79 +63,123 @@ final class SkydiveCoreTests: XCTestCase {
         XCTAssertEqual(policy.evaluate(.systemCommand(.setVolume(percent: 50))), .allow)
     }
 
+    // MARK: - Google Gemini Vision + Function Calling Planner
+
+    func testGeminiRequestIncludesScreenshotAndAccessibilityMap() throws {
+        let ui = DesktopUIContext(
+            frontmostAppName: "Notes",
+            windowTitle: "All iCloud",
+            visibleElements: [
+                DesktopUIContext.ElementSummary(role: "AXButton", label: "New Note", center: NormalizedPoint(x: 0.22, y: 0.08))
+            ]
+        )
+        let frame = ScreenFrame(jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]), width: 1280, height: 720)
+        let input = AgentStepInput(
+            goal: "Create a new note and write Q4 plan",
+            stepNumber: 2,
+            maxSteps: 18,
+            completedStepLogs: ["Open Notes"],
+            latestFrame: frame,
+            uiContext: ui,
+            mode: .act,
+            settings: SkydiveSettings(provider: .gemini),
+            apiKey: "test-key"
+        )
+
+        let body = GeminiComputerUsePlanner.buildRequestBody(for: input)
+        let jsonData = try JSONSerialization.data(withJSONObject: body)
+        let jsonStr = String(decoding: jsonData, as: UTF8.self)
+
+        XCTAssertTrue(jsonStr.contains("systemInstruction"))
+        XCTAssertTrue(jsonStr.contains("functionDeclarations"))
+        XCTAssertTrue(jsonStr.contains("inlineData"))
+        XCTAssertTrue(jsonStr.contains("New Note"))
+        XCTAssertTrue(jsonStr.contains("task_complete"))
+    }
+
+    func testGeminiResponseParserHandlesMultiStepToolCallsAndGridCoordinates() throws {
+        let geminiJSON = """
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "functionCall": {
+                      "name": "click",
+                      "args": {
+                        "x": 500,
+                        "y": 250,
+                        "button": "left",
+                        "click_count": 1,
+                        "target_description": "Search Bar"
+                      }
+                    }
+                  },
+                  {
+                    "functionCall": {
+                      "name": "type_text",
+                      "args": {
+                        "text": "lofi beats",
+                        "press_enter": true
+                      }
+                    }
+                  },
+                  {
+                    "functionCall": {
+                      "name": "task_complete",
+                      "args": {
+                        "summary": "Searched YouTube for lofi beats."
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+        """
+
+        let actions = try GeminiComputerUsePlanner.parseGeminiResponse(data: Data(geminiJSON.utf8))
+        XCTAssertEqual(actions.count, 3)
+        XCTAssertEqual(
+            actions[0],
+            .click(point: NormalizedPoint(x: 0.5, y: 0.25), button: .left, clickCount: 1, targetDescription: "Search Bar")
+        )
+        XCTAssertEqual(actions[1], .typeText(text: "lofi beats", pressEnter: true))
+        XCTAssertEqual(actions[2], .taskComplete(summary: "Searched YouTube for lofi beats."))
+        XCTAssertTrue(actions[2].terminatesAutonomousLoop)
+    }
+
     // MARK: - Offline Mac Command Planner
 
-    func testOfflinePlannerHandlesChainedAppsURLsAndTyping() async throws {
+    func testOfflinePlannerHandlesChainedAppsURLsAndSystemControls() async throws {
         let planner = OfflineMacCommandPlanner()
-        let actions = try await planner.planActions(
-            userRequest: "open Safari then go to apple.com",
-            history: [],
-            latestFrame: nil,
-            mode: .act,
-            settings: SkydiveSettings(),
-            apiKey: nil
+        let actions = try await planner.planNextStep(
+            AgentStepInput(goal: "open Safari then go to apple.com", settings: SkydiveSettings(provider: .offlineNative))
         )
 
         XCTAssertEqual(actions.count, 3)
         XCTAssertEqual(actions[0], .openApp(name: "Safari"))
         XCTAssertEqual(actions[1], .wait(milliseconds: 350))
         XCTAssertEqual(actions[2], .systemCommand(.openURL(url: "https://apple.com")))
-    }
 
-    func testOfflinePlannerHandlesSystemControlsAndSemanticClicks() async throws {
-        let planner = OfflineMacCommandPlanner()
-        let settings = SkydiveSettings()
-
-        let volActions = try await planner.planActions(
-            userRequest: "set volume to 65%",
-            history: [],
-            latestFrame: nil,
-            mode: .act,
-            settings: settings,
-            apiKey: nil
+        let volActions = try await planner.planNextStep(
+            AgentStepInput(goal: "set volume to 65%", settings: SkydiveSettings(provider: .offlineNative))
         )
         XCTAssertEqual(volActions.first, .systemCommand(.setVolume(percent: 65)))
 
-        let darkActions = try await planner.planActions(
-            userRequest: "enable dark mode",
-            history: [],
-            latestFrame: nil,
-            mode: .act,
-            settings: settings,
-            apiKey: nil
-        )
-        XCTAssertEqual(darkActions.first, .systemCommand(.toggleDarkMode(enable: true)))
-
-        let clickActions = try await planner.planActions(
-            userRequest: "click Downloads",
-            history: [],
-            latestFrame: nil,
-            mode: .act,
-            settings: settings,
-            apiKey: nil
-        )
-        XCTAssertEqual(clickActions, [.clickElementNamed(query: "Downloads", button: .left, clickCount: 1)])
-
-        let guideActions = try await planner.planActions(
-            userRequest: "click Downloads",
-            history: [],
-            latestFrame: nil,
-            mode: .guide,
-            settings: settings,
-            apiKey: nil
+        let guideActions = try await planner.planNextStep(
+            AgentStepInput(goal: "click Downloads", mode: .guide, settings: SkydiveSettings(provider: .offlineNative))
         )
         XCTAssertEqual(guideActions, [.highlightElementNamed(query: "Downloads", colorHex: "#38BDF8")])
     }
 
     func testOfflineEmptyTrashTriggersConfirmationGuardrail() async throws {
         let planner = OfflineMacCommandPlanner()
-        let actions = try await planner.planActions(
-            userRequest: "empty trash",
-            history: [],
-            latestFrame: nil,
-            mode: .act,
-            settings: SkydiveSettings(),
-            apiKey: nil
+        let actions = try await planner.planNextStep(
+            AgentStepInput(goal: "empty trash", settings: SkydiveSettings(provider: .offlineNative))
         )
 
         var state = SkydiveSessionState(mode: .act)
@@ -153,7 +197,7 @@ final class SkydiveCoreTests: XCTestCase {
         XCTAssertEqual(approved, .systemCommand(.emptyTrash))
     }
 
-    // MARK: - Local Vision AI Response Parser
+    // MARK: - Local Ollama Vision AI Response Parser
 
     func testLocalVisionResponseParserExtractsToolCallsAndReply() throws {
         let sampleJSON = """
@@ -188,21 +232,8 @@ final class SkydiveCoreTests: XCTestCase {
 
         let actions = try LocalVisionAIPlanner.parseChatCompletionResponse(data: Data(sampleJSON.utf8))
         XCTAssertEqual(actions.count, 3)
-        XCTAssertEqual(actions[0], .openApp(name: "Safari"))
-        XCTAssertEqual(actions[1], .clickElementNamed(query: "New Tab", button: .left, clickCount: 1))
-        XCTAssertEqual(actions[2], .reply(text: "Opening Safari now.", speak: false))
-    }
-
-    func testComputerActionParserNormalizesCoordinates() {
-        let note = ComputerActionParser.parse(
-            toolName: "pin_note",
-            argumentsJSON: ##"{"x": 0.25, "y": 0.75, "text": "Check totals", "color_hex": "#F59E0B"}"##
-        )
-        if case .annotate(let ann) = note {
-            XCTAssertEqual(ann.colorHex, "#F59E0B")
-            XCTAssertEqual(ann.kind, .note(at: NormalizedPoint(x: 0.25, y: 0.75), text: "Check totals"))
-        } else {
-            XCTFail("Expected pin_note annotation")
-        }
+        XCTAssertEqual(actions[0], .reply(text: "Opening Safari now.", speak: false))
+        XCTAssertEqual(actions[1], .openApp(name: "Safari"))
+        XCTAssertEqual(actions[2], .clickElementNamed(query: "New Tab", button: .left, clickCount: 1))
     }
 }

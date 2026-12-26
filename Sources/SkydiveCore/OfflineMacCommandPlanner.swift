@@ -7,14 +7,10 @@ import Foundation
 public struct OfflineMacCommandPlanner: ComputerUsePlanner {
     public init() {}
 
-    public func planActions(
-        userRequest: String,
-        history: [SessionMessage],
-        latestFrame: ScreenFrame?,
-        mode: SkydiveMode,
-        settings: SkydiveSettings,
-        apiKey: String?
-    ) async throws -> [ComputerAction] {
+    public func planNextStep(_ input: AgentStepInput) async throws -> [ComputerAction] {
+        let userRequest = input.goal
+        let mode = input.mode
+        let settings = input.settings
         let clauses = splitChainedClauses(userRequest)
         var actions: [ComputerAction] = []
 

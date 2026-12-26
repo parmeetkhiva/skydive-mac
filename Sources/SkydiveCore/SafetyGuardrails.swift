@@ -204,7 +204,7 @@ public struct DestructiveActionPolicy: Sendable {
                 return .allow
             }
 
-        case .moveMouse, .drag, .scroll, .openApp, .wait, .annotate, .clearAnnotations, .reply, .highlightElementNamed:
+        case .moveMouse, .drag, .scroll, .openApp, .wait, .annotate, .clearAnnotations, .reply, .highlightElementNamed, .taskComplete, .askUser:
             return .allow
         }
     }

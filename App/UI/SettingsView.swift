@@ -1,3 +1,4 @@
+import AppKit
 import SkydiveCore
 import SwiftUI
 
@@ -7,8 +8,8 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
-            offlineEngineTab
-                .tabItem { Label("Offline Engine", systemImage: "desktopcomputer") }
+            aiEngineTab
+                .tabItem { Label("AI & Offline Engine", systemImage: "sparkles") }
 
             speedAndGeneralTab
                 .tabItem { Label("Speed & Voice", systemImage: "gauge.with.dots.needle.67percent") }
@@ -20,29 +21,59 @@ struct SettingsView: View {
                 .tabItem { Label("Permissions", systemImage: "lock.shield") }
         }
         .padding(18)
-        .frame(width: 580, height: 450)
+        .frame(width: 600, height: 470)
     }
 
-    private var offlineEngineTab: some View {
+    private var aiEngineTab: some View {
         Form {
-            Section("100% Offline Mac Control (No ChatGPT / Cloud Required)") {
-                Picker("Control Engine", selection: $coordinator.settings.provider) {
+            Section("Autonomous Computer-Use Engine") {
+                Picker("Engine", selection: $coordinator.settings.provider) {
                     ForEach(BackendProvider.allCases) { provider in
                         Text(provider.displayName).tag(provider)
                     }
                 }
                 .pickerStyle(.radioGroup)
 
-                if coordinator.settings.provider == .offlineNative {
-                    Text("Uses native macOS Accessibility UI tree, on-device Apple Vision OCR, AppleScript, and CGEvent to click any visible element, manage apps/windows, adjust volume/dark mode/media, type, and run local commands with zero internet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
+                switch coordinator.settings.provider {
+                case .gemini:
+                    SecureField("Google Gemini API Key (saved in macOS Keychain)", text: $coordinator.apiKey)
+                    TextField("Default Gemini Model", text: $coordinator.settings.geminiModelDefault)
+                    TextField("Fastest Gemini Model", text: $coordinator.settings.geminiModelFastest)
+                    Stepper(
+                        "Max autonomous steps per task: \(coordinator.settings.maxAutonomousStepsPerTask)",
+                        value: $coordinator.settings.maxAutonomousStepsPerTask,
+                        in: 5...40,
+                        step: 1
+                    )
+                    HStack {
+                        Text("Supports gemini-3.8-flash, gemini-3.5-flash-lite, gemini-helium, gemini-4-neon.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Get Gemini API Key ↗") {
+                            if let url = URL(string: "https://aistudio.google.com/apikey") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+
+                case .localOllama:
                     TextField("Local Server Base URL", text: $coordinator.settings.localServerBaseURL)
                     TextField("Default Local Vision Model", text: $coordinator.settings.localVisionModelDefault)
                     TextField("Fastest Local Vision Model", text: $coordinator.settings.localVisionModelFastest)
-                    SecureField("Optional Local Server Token (leave blank for Ollama)", text: $coordinator.apiKey)
-                    Text("Tip: Install Ollama locally and run `ollama pull qwen2.5vl:7b` for 100% offline visual AI reasoning. If Ollama is stopped, Skydive automatically falls back to the built-in offline Mac engine.")
+                    Stepper(
+                        "Max autonomous steps per task: \(coordinator.settings.maxAutonomousStepsPerTask)",
+                        value: $coordinator.settings.maxAutonomousStepsPerTask,
+                        in: 5...40,
+                        step: 1
+                    )
+                    Text("100% offline multi-step vision loop via Ollama (`ollama pull qwen2.5vl:7b`) or LM Studio. Falls back to built-in offline Mac commands if Ollama is stopped.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                case .offlineNative:
+                    Text("Zero internet & zero setup. Uses macOS Accessibility UI tree, on-device Apple Vision OCR, AppleScript, and CGEvent for instant local app, window, click, typing, volume, and system control.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -73,7 +104,7 @@ struct SettingsView: View {
 
             Section("Voice & Defaults") {
                 Picker("Default Mode", selection: $coordinator.settings.defaultMode) {
-                    Text("Act (Control mouse, keyboard & system)").tag(SkydiveMode.act)
+                    Text("Act (Autonomous mouse, keyboard & apps)").tag(SkydiveMode.act)
                     Text("Guide (Highlight elements on screen only)").tag(SkydiveMode.guide)
                 }
 
@@ -123,31 +154,31 @@ struct SettingsView: View {
 
     private var permissionsTab: some View {
         Form {
-            Section("macOS Privacy Permissions (All Processing Stays On-Device)") {
+            Section("macOS Privacy Permissions") {
                 permissionRow(
                     title: "Screen Recording",
-                    detail: "Allows on-device Vision OCR & local screen capture to find buttons on screen.",
+                    detail: "Allows Skydive to capture fresh screenshots (excluding its HUD) for Gemini / Ollama / Vision OCR.",
                     granted: permissions.hasScreenRecording,
                     action: permissions.requestScreenRecording
                 )
 
                 permissionRow(
                     title: "Accessibility",
-                    detail: "Allows Skydive to read UI buttons, snap windows, click/type, and detect Esc ×2.",
+                    detail: "Allows Skydive to read UI buttons, control mouse & keyboard, snap windows, and detect Esc ×2.",
                     granted: permissions.hasAccessibility,
                     action: permissions.requestAccessibility
                 )
 
                 permissionRow(
                     title: "Microphone",
-                    detail: "Enables offline voice control via your Mac's microphone.",
+                    detail: "Enables real-time voice commands via your Mac's microphone.",
                     granted: permissions.hasMicrophone,
                     action: permissions.requestMicrophone
                 )
 
                 permissionRow(
                     title: "Speech Recognition",
-                    detail: "Powers 100% on-device macOS voice transcription (no cloud required).",
+                    detail: "Powers on-device macOS voice transcription.",
                     granted: permissions.hasSpeechRecognition,
                     action: permissions.requestSpeechRecognition
                 )

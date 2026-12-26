@@ -31,7 +31,6 @@ struct HUDView: View {
 
     private var mainCapsuleBar: some View {
         HStack(spacing: 9) {
-            // Live voice waveform / microphone mute toggle
             Button {
                 coordinator.toggleMicrophone()
             } label: {
@@ -42,13 +41,12 @@ struct HUDView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help(coordinator.session.isMicrophoneMuted ? "Start offline voice control" : "Mute microphone")
+            .help(coordinator.session.isMicrophoneMuted ? "Start voice control" : "Mute microphone")
 
-            // Unified voice + text input field
             VStack(alignment: .leading, spacing: 2) {
                 TextField(
                     coordinator.audioService.livePartialTranscript.isEmpty
-                        ? "Offline Mac Control — e.g. \"open Safari\", \"click Settings\", \"dark mode\"…"
+                        ? "Tell Skydive any Mac task — e.g. \"open Notes, write a meeting agenda\"…"
                         : coordinator.audioService.livePartialTranscript,
                     text: $inputText
                 )
@@ -68,7 +66,6 @@ struct HUDView: View {
                 }
             }
 
-            // Act vs Guide toggle pill
             Picker("", selection: Binding(
                 get: { coordinator.session.mode },
                 set: { coordinator.setMode($0) }
@@ -78,7 +75,7 @@ struct HUDView: View {
             }
             .pickerStyle(.segmented)
             .frame(width: 102)
-            .help("Act controls your Mac; Guide highlights UI elements on screen")
+            .help("Act controls mouse & keyboard autonomously; Guide highlights elements on screen")
 
             if !coordinator.session.annotations.isEmpty {
                 Button {
@@ -131,7 +128,7 @@ struct HUDView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .help("Toggle live activity & command help")
+            .help("Toggle live action log")
 
             Button {
                 NSApp.activate(ignoringOtherApps: true)
@@ -143,7 +140,7 @@ struct HUDView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .help("Settings (⌘,)")
+            .help("Settings — Configure Gemini, Local Ollama, or Offline Mode (⌘,)")
 
             Button {
                 coordinator.hideHUD()
@@ -155,17 +152,16 @@ struct HUDView: View {
                     .background(Color.white.opacity(0.1), in: Circle())
             }
             .buttonStyle(.plain)
-            .help("Hide HUD (⌥Space to bring back)")
+            .help("Hide HUD (⌥Space to show again)")
 
-            // Direct 1-click Quit button so the app is always easy to close
             Button {
                 coordinator.quitApp()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(0.92))
                     .frame(width: 22, height: 22)
-                    .background(Color.red.opacity(0.75), in: Circle())
+                    .background(Color.red.opacity(0.78), in: Circle())
             }
             .buttonStyle(.plain)
             .help("Quit Skydive (⌘Q)")
@@ -195,8 +191,11 @@ struct HUDView: View {
     }
 
     private var statusSubtitle: String {
-        let engineBadge = coordinator.settings.provider == .offlineNative ? "Offline" : "Local AI"
-        return "\(engineBadge) • \(coordinator.session.phase.statusLabel)"
+        let engine = coordinator.settings.provider.shortBadge
+        if coordinator.activeAutonomousStep > 0 && coordinator.activeAutonomousMaxSteps > 0 {
+            return "\(engine) • Step \(coordinator.activeAutonomousStep)/\(coordinator.activeAutonomousMaxSteps) • \(coordinator.session.phase.statusLabel)"
+        }
+        return "\(engine) • \(coordinator.session.phase.statusLabel)"
     }
 
     private func confirmationBanner(_ pending: PendingConfirmation) -> some View {
@@ -274,7 +273,7 @@ struct HUDView: View {
     private var transcriptDrawer: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Offline Mac Control Session")
+                Text("Live Agent Activity (\(coordinator.settings.provider.shortBadge))")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.68))
                 Spacer()
@@ -286,12 +285,12 @@ struct HUDView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if coordinator.session.messages.isEmpty {
-                        Text("Works 100% offline. Try: \"open Safari then go to apple.com\", \"click Downloads\", \"volume 50%\", \"dark mode\", \"snap left\", \"take screenshot\", \"type Hello\", or \"empty trash\".")
+                        Text("Complex tasks (Gemini / Local Ollama): \"Open Notes, create a new note titled Trip Plan, and list 5 packing items\" or \"Open Safari, search YouTube for lofi beats, and play the first video\".")
                             .font(.system(size: 12))
                             .foregroundStyle(.white.opacity(0.58))
                             .padding(.vertical, 8)
                     } else {
-                        ForEach(coordinator.session.messages.suffix(20)) { msg in
+                        ForEach(coordinator.session.messages.suffix(25)) { msg in
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: icon(for: msg.role))
                                     .font(.system(size: 11))

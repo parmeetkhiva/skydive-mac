@@ -29,7 +29,46 @@ public enum MouseButton: String, Codable, Equatable, Sendable {
     case center
 }
 
-/// Native macOS system-level operations executed 100% offline.
+/// Snapshot of the currently active macOS UI context passed alongside every screenshot
+/// so Gemini / Local VLM knows the exact app, window title, and real Accessibility coordinates.
+public struct DesktopUIContext: Sendable, Equatable {
+    public struct ElementSummary: Sendable, Equatable {
+        public let role: String
+        public let label: String
+        public let center: NormalizedPoint
+
+        public init(role: String, label: String, center: NormalizedPoint) {
+            self.role = role
+            self.label = label
+            self.center = center
+        }
+    }
+
+    public let frontmostAppName: String
+    public let windowTitle: String
+    public let visibleElements: [ElementSummary]
+
+    public init(frontmostAppName: String, windowTitle: String = "", visibleElements: [ElementSummary] = []) {
+        self.frontmostAppName = frontmostAppName
+        self.windowTitle = windowTitle
+        self.visibleElements = visibleElements
+    }
+
+    public func formattedForPrompt() -> String {
+        var lines: [String] = [
+            "Frontmost App: \(frontmostAppName)\(windowTitle.isEmpty ? "" : " — Window: \"\(windowTitle)\"")"
+        ]
+        if !visibleElements.isEmpty {
+            lines.append("Interactive macOS UI Elements (normalized [x, y] in 0.0...1.0):")
+            for (idx, el) in visibleElements.prefix(40).enumerated() {
+                lines.append(String(format: "  [%d] %@ \"%@\" at (%.3f, %.3f)", idx + 1, el.role, el.label, el.center.x, el.center.y))
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Native macOS system-level operations executed offline.
 public enum MacSystemCommand: Codable, Equatable, Sendable {
     case quitApp(name: String)
     case openURL(url: String)
@@ -109,13 +148,11 @@ public struct ScreenAnnotation: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-/// Structured computer-use, offline UI-target lookup, system control, and visual guidance actions.
+/// Structured computer-use, autonomous loop control, system control, and visual guidance actions.
 public enum ComputerAction: Codable, Equatable, Sendable {
     case moveMouse(point: NormalizedPoint)
     case click(point: NormalizedPoint, button: MouseButton, clickCount: Int, targetDescription: String?)
-    /// Offline semantic UI click: locates the target label via macOS Accessibility tree + on-device Vision OCR and clicks it.
     case clickElementNamed(query: String, button: MouseButton, clickCount: Int)
-    /// Offline semantic visual pointer: locates the target label via Accessibility + Vision OCR and draws a pointer/highlight over it.
     case highlightElementNamed(query: String, colorHex: String)
     case drag(from: NormalizedPoint, to: NormalizedPoint)
     case scroll(point: NormalizedPoint, deltaX: Int, deltaY: Int)
@@ -127,6 +164,10 @@ public enum ComputerAction: Codable, Equatable, Sendable {
     case annotate(ScreenAnnotation)
     case clearAnnotations
     case reply(text: String, speak: Bool)
+    /// Signals that the multi-step autonomous goal is verified complete on screen.
+    case taskComplete(summary: String)
+    /// Pauses the autonomous loop and asks the user for clarification, login, or choice.
+    case askUser(question: String)
 
     public var summary: String {
         switch self {
@@ -140,9 +181,9 @@ public enum ComputerAction: Codable, Equatable, Sendable {
             return String(format: "%@ at (%.0f%%, %.0f%%)", clickWord, p.x * 100, p.y * 100)
         case .clickElementNamed(let query, let button, let count):
             let clickWord = count == 2 ? "Double-click" : (button == .right ? "Right-click" : "Click")
-            return "\(clickWord) \"\(query)\" (AX/OCR)"
+            return "\(clickWord) \"\(query)\""
         case .highlightElementNamed(let query, _):
-            return "Locate & highlight \"\(query)\""
+            return "Highlight \"\(query)\""
         case .drag:
             return "Drag across screen"
         case .scroll(_, let dx, let dy):
@@ -170,6 +211,10 @@ public enum ComputerAction: Codable, Equatable, Sendable {
             return "Clear on-screen marks"
         case .reply(let text, _):
             return text
+        case .taskComplete(let summary):
+            return "Done: \(summary)"
+        case .askUser(let question):
+            return question
         }
     }
 
@@ -177,35 +222,54 @@ public enum ComputerAction: Codable, Equatable, Sendable {
         switch self {
         case .moveMouse, .click, .clickElementNamed, .drag, .scroll, .typeText, .hotkey, .openApp, .systemCommand:
             return true
-        case .highlightElementNamed, .wait, .annotate, .clearAnnotations, .reply:
+        case .highlightElementNamed, .wait, .annotate, .clearAnnotations, .reply, .taskComplete, .askUser:
+            return false
+        }
+    }
+
+    public var terminatesAutonomousLoop: Bool {
+        switch self {
+        case .taskComplete, .askUser:
+            return true
+        default:
             return false
         }
     }
 }
 
-/// Parses JSON tool calls from local VLM endpoints (Ollama / LM Studio / Skydive-Neo) into typed `ComputerAction`s.
+/// Parses both JSON-string arguments (Ollama/OpenAI) and dictionary arguments (Google Gemini `functionCall.args`).
 public enum ComputerActionParser {
     public static func parse(toolName: String, argumentsJSON: String, defaultColorHex: String = "#38BDF8") -> ComputerAction? {
         guard let data = argumentsJSON.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
+        return parse(toolName: toolName, arguments: dict, defaultColorHex: defaultColorHex)
+    }
 
+    public static func parse(toolName: String, arguments dict: [String: Any], defaultColorHex: String = "#38BDF8") -> ComputerAction? {
         func num(_ key: String, fallback: Double = 0) -> Double {
             if let d = dict[key] as? Double { return d }
             if let i = dict[key] as? Int { return Double(i) }
             if let n = dict[key] as? NSNumber { return n.doubleValue }
+            if let s = dict[key] as? String, let d = Double(s) { return d }
             return fallback
         }
 
         func normPoint(xKey: String = "x", yKey: String = "y") -> NormalizedPoint {
             var x = num(xKey)
             var y = num(yKey)
+            // Support 0...1 normalized, 0...1000 Gemini grid, or 1280x720 pixel coordinates seamlessly
             if x > 1.0 || y > 1.0 {
-                let refW = num("screen_width", fallback: 1280)
-                let refH = num("screen_height", fallback: 720)
-                x = x / max(refW, 1)
-                y = y / max(refH, 1)
+                if x <= 1000.0 && y <= 1000.0 && dict["screen_width"] == nil {
+                    x /= 1000.0
+                    y /= 1000.0
+                } else {
+                    let refW = num("screen_width", fallback: 1280)
+                    let refH = num("screen_height", fallback: 720)
+                    x /= max(refW, 1)
+                    y /= max(refH, 1)
+                }
             }
             return NormalizedPoint(x: x, y: y)
         }
@@ -233,8 +297,8 @@ public enum ComputerActionParser {
 
         case "scroll":
             let dx = Int(num("delta_x", fallback: 0))
-            let dy = Int(num("delta_y", fallback: -3))
-            return .scroll(point: normPoint(), deltaX: dx, deltaY: dy)
+            let dy = Int(num("delta_y", fallback: -4))
+            return .scroll(point: normPoint(xKey: "x", yKey: "y"), deltaX: dx, deltaY: dy)
 
         case "type_text":
             guard let text = dict["text"] as? String else { return nil }
@@ -249,9 +313,17 @@ public enum ComputerActionParser {
             guard let name = dict["name"] as? String, !name.isEmpty else { return nil }
             return .openApp(name: name)
 
+        case "open_url":
+            guard let url = dict["url"] as? String, !url.isEmpty else { return nil }
+            return .systemCommand(.openURL(url: url))
+
+        case "run_shell":
+            guard let cmd = dict["command"] as? String, !cmd.isEmpty else { return nil }
+            return .systemCommand(.runShellCommand(command: cmd))
+
         case "wait":
-            let ms = Int(num("milliseconds", fallback: 500))
-            return .wait(milliseconds: max(50, min(ms, 10_000)))
+            let ms = Int(num("milliseconds", fallback: 600))
+            return .wait(milliseconds: max(100, min(ms, 10_000)))
 
         case "show_pointer":
             let color = dict["color_hex"] as? String ?? defaultColorHex
@@ -262,9 +334,9 @@ public enum ComputerActionParser {
             let color = dict["color_hex"] as? String ?? defaultColorHex
             var x = num("x"), y = num("y"), w = num("width", fallback: 0.15), h = num("height", fallback: 0.08)
             if x > 1.0 || y > 1.0 || w > 1.0 || h > 1.0 {
-                let refW = num("screen_width", fallback: 1280)
-                let refH = num("screen_height", fallback: 720)
-                x /= refW; y /= refH; w /= refW; h /= refH
+                let scaleW = (x <= 1000 && y <= 1000 && dict["screen_width"] == nil) ? 1000.0 : num("screen_width", fallback: 1280)
+                let scaleH = (x <= 1000 && y <= 1000 && dict["screen_height"] == nil) ? 1000.0 : num("screen_height", fallback: 720)
+                x /= scaleW; y /= scaleH; w /= scaleW; h /= scaleH
             }
             return .annotate(ScreenAnnotation(
                 kind: .highlightBox(
@@ -295,6 +367,14 @@ public enum ComputerActionParser {
             guard let text = dict["text"] as? String else { return nil }
             let speak = dict["speak"] as? Bool ?? false
             return .reply(text: text, speak: speak)
+
+        case "task_complete":
+            let summary = (dict["summary"] as? String) ?? "Task completed."
+            return .taskComplete(summary: summary)
+
+        case "ask_user":
+            guard let q = dict["question"] as? String, !q.isEmpty else { return nil }
+            return .askUser(question: q)
 
         default:
             return nil
