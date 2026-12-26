@@ -7,7 +7,7 @@ import Vision
 
 struct LocatedScreenTarget: Sendable {
     let label: String
-    let center: NormalizedPoint
+    let center: SkydiveCore.NormalizedPoint
     let normalizedX: Double
     let normalizedY: Double
     let normalizedWidth: Double
@@ -80,7 +80,7 @@ final class OfflineScreenLocator: Sendable {
                     let nh = Double(rect.height / screenBounds.height)
                     let target = LocatedScreenTarget(
                         label: text,
-                        center: NormalizedPoint(x: nx + nw / 2.0, y: ny + nh / 2.0),
+                        center: SkydiveCore.NormalizedPoint(x: nx + nw / 2.0, y: ny + nh / 2.0),
                         normalizedX: min(max(nx, 0), 1),
                         normalizedY: min(max(ny, 0), 1),
                         normalizedWidth: min(max(nw, 0.01), 1),
