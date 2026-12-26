@@ -1,0 +1,235 @@
+import Foundation
+
+/// Normalized point on the active display (`0.0...1.0` along X and Y from top-left).
+public struct NormalizedPoint: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = min(max(x, 0.0), 1.0)
+        self.y = min(max(y, 0.0), 1.0)
+    }
+
+    /// Converts a virtual capture coordinate (e.g. 1280x720) to normalized display coordinates.
+    public static func fromPixels(x: Double, y: Double, width: Double, height: Double) -> NormalizedPoint {
+        guard width > 0, height > 0 else { return NormalizedPoint(x: 0, y: 0) }
+        return NormalizedPoint(x: x / width, y: y / height)
+    }
+
+    /// Maps normalized coordinates onto a physical display rectangle (top-left origin).
+    public func toScreenPoint(screenOriginX: Double = 0, screenOriginY: Double = 0, screenWidth: Double, screenHeight: Double) -> (x: Double, y: Double) {
+        (
+            x: screenOriginX + x * screenWidth,
+            y: screenOriginY + y * screenHeight
+        )
+    }
+}
+
+public enum MouseButton: String, Codable, Equatable, Sendable {
+    case left
+    case right
+    case center
+}
+
+/// On-screen visual guidance annotations drawn on top of macOS windows (Skydive's guidance layer).
+public enum ScreenAnnotationKind: Codable, Equatable, Sendable {
+    case pointer(at: NormalizedPoint, label: String?)
+    case highlightBox(x: Double, y: Double, width: Double, height: Double, label: String?)
+    case arrow(from: NormalizedPoint, to: NormalizedPoint, label: String?)
+    case note(at: NormalizedPoint, text: String)
+}
+
+public struct ScreenAnnotation: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public let kind: ScreenAnnotationKind
+    public let colorHex: String
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        kind: ScreenAnnotationKind,
+        colorHex: String = "#38BDF8",
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.kind = kind
+        self.colorHex = colorHex
+        self.createdAt = createdAt
+    }
+}
+
+/// Structured computer-use and on-screen guidance actions returned by the model.
+public enum ComputerAction: Codable, Equatable, Sendable {
+    case moveMouse(point: NormalizedPoint)
+    case click(point: NormalizedPoint, button: MouseButton, clickCount: Int, targetDescription: String?)
+    case drag(from: NormalizedPoint, to: NormalizedPoint)
+    case scroll(point: NormalizedPoint, deltaX: Int, deltaY: Int)
+    case typeText(text: String, pressEnter: Bool)
+    case hotkey(keys: [String], description: String?)
+    case openApp(name: String)
+    case wait(milliseconds: Int)
+    case annotate(ScreenAnnotation)
+    case clearAnnotations
+    case reply(text: String, speak: Bool)
+
+    public var summary: String {
+        switch self {
+        case .moveMouse(let p):
+            return String(format: "Move cursor to (%.0f%%, %.0f%%)", p.x * 100, p.y * 100)
+        case .click(let p, let button, let count, let desc):
+            let clickWord = count == 2 ? "Double-click" : (button == .right ? "Right-click" : "Click")
+            if let desc, !desc.isEmpty {
+                return "\(clickWord) \"\(desc)\""
+            }
+            return String(format: "%@ at (%.0f%%, %.0f%%)", clickWord, p.x * 100, p.y * 100)
+        case .drag:
+            return "Drag across screen"
+        case .scroll(_, let dx, let dy):
+            return "Scroll (\(dx), \(dy))"
+        case .typeText(let text, let enter):
+            let preview = text.count > 36 ? String(text.prefix(36)) + "…" : text
+            return enter ? "Type \"\(preview)\" + Return" : "Type \"\(preview)\""
+        case .hotkey(let keys, let desc):
+            let combo = keys.joined(separator: "+")
+            return desc.map { "\($0) (\(combo))" } ?? "Shortcut \(combo)"
+        case .openApp(let name):
+            return "Open \(name)"
+        case .wait(let ms):
+            return "Wait \(ms)ms"
+        case .annotate(let ann):
+            switch ann.kind {
+            case .pointer(_, let label): return "Point to \(label ?? "target")"
+            case .highlightBox(_, _, _, _, let label): return "Highlight \(label ?? "region")"
+            case .arrow(_, _, let label): return "Draw arrow\(label.map { ": \($0)" } ?? "")"
+            case .note(_, let text): return "Pin note: \(text)"
+            }
+        case .clearAnnotations:
+            return "Clear on-screen marks"
+        case .reply(let text, _):
+            return text
+        }
+    }
+
+    public var isInputAction: Bool {
+        switch self {
+        case .moveMouse, .click, .drag, .scroll, .typeText, .hotkey, .openApp:
+            return true
+        case .wait, .annotate, .clearAnnotations, .reply:
+            return false
+        }
+    }
+}
+
+/// Parses OpenAI / OpenAI-compatible JSON tool calls into strongly-typed `ComputerAction`s.
+public enum ComputerActionParser {
+    public static func parse(toolName: String, argumentsJSON: String, defaultColorHex: String = "#38BDF8") -> ComputerAction? {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        func num(_ key: String, fallback: Double = 0) -> Double {
+            if let d = dict[key] as? Double { return d }
+            if let i = dict[key] as? Int { return Double(i) }
+            if let n = dict[key] as? NSNumber { return n.doubleValue }
+            return fallback
+        }
+
+        func normPoint(xKey: String = "x", yKey: String = "y") -> NormalizedPoint {
+            var x = num(xKey)
+            var y = num(yKey)
+            // Automatically normalize 0...1000 or pixel coordinates if > 1.0
+            if x > 1.0 || y > 1.0 {
+                let refW = num("screen_width", fallback: 1280)
+                let refH = num("screen_height", fallback: 720)
+                x = x / max(refW, 1)
+                y = y / max(refH, 1)
+            }
+            return NormalizedPoint(x: x, y: y)
+        }
+
+        switch toolName {
+        case "move_mouse":
+            return .moveMouse(point: normPoint())
+
+        case "click":
+            let button = MouseButton(rawValue: (dict["button"] as? String ?? "left").lowercased()) ?? .left
+            let count = Int(num("click_count", fallback: 1))
+            let target = dict["target_description"] as? String
+            return .click(point: normPoint(), button: button, clickCount: max(1, count), targetDescription: target)
+
+        case "drag":
+            let from = normPoint(xKey: "from_x", yKey: "from_y")
+            let to = normPoint(xKey: "to_x", yKey: "to_y")
+            return .drag(from: from, to: to)
+
+        case "scroll":
+            let dx = Int(num("delta_x", fallback: 0))
+            let dy = Int(num("delta_y", fallback: -3))
+            return .scroll(point: normPoint(), deltaX: dx, deltaY: dy)
+
+        case "type_text":
+            guard let text = dict["text"] as? String else { return nil }
+            let pressEnter = dict["press_enter"] as? Bool ?? false
+            return .typeText(text: text, pressEnter: pressEnter)
+
+        case "press_hotkey":
+            guard let keys = dict["keys"] as? [String], !keys.isEmpty else { return nil }
+            return .hotkey(keys: keys, description: dict["description"] as? String)
+
+        case "open_app":
+            guard let name = dict["name"] as? String, !name.isEmpty else { return nil }
+            return .openApp(name: name)
+
+        case "wait":
+            let ms = Int(num("milliseconds", fallback: 500))
+            return .wait(milliseconds: max(50, min(ms, 10_000)))
+
+        case "show_pointer":
+            let color = dict["color_hex"] as? String ?? defaultColorHex
+            let label = dict["label"] as? String
+            return .annotate(ScreenAnnotation(kind: .pointer(at: normPoint(), label: label), colorHex: color))
+
+        case "highlight_region":
+            let color = dict["color_hex"] as? String ?? defaultColorHex
+            var x = num("x"), y = num("y"), w = num("width", fallback: 0.15), h = num("height", fallback: 0.08)
+            if x > 1.0 || y > 1.0 || w > 1.0 || h > 1.0 {
+                let refW = num("screen_width", fallback: 1280)
+                let refH = num("screen_height", fallback: 720)
+                x /= refW; y /= refH; w /= refW; h /= refH
+            }
+            return .annotate(ScreenAnnotation(
+                kind: .highlightBox(
+                    x: min(max(x, 0), 1),
+                    y: min(max(y, 0), 1),
+                    width: min(max(w, 0.01), 1),
+                    height: min(max(h, 0.01), 1),
+                    label: dict["label"] as? String
+                ),
+                colorHex: color
+            ))
+
+        case "draw_arrow":
+            let color = dict["color_hex"] as? String ?? defaultColorHex
+            let from = normPoint(xKey: "from_x", yKey: "from_y")
+            let to = normPoint(xKey: "to_x", yKey: "to_y")
+            return .annotate(ScreenAnnotation(kind: .arrow(from: from, to: to, label: dict["label"] as? String), colorHex: color))
+
+        case "pin_note":
+            guard let text = dict["text"] as? String, !text.isEmpty else { return nil }
+            let color = dict["color_hex"] as? String ?? defaultColorHex
+            return .annotate(ScreenAnnotation(kind: .note(at: normPoint(), text: text), colorHex: color))
+
+        case "clear_annotations":
+            return .clearAnnotations
+
+        case "reply_to_user":
+            guard let text = dict["text"] as? String else { return nil }
+            let speak = dict["speak"] as? Bool ?? false
+            return .reply(text: text, speak: speak)
+
+        default:
+            return nil
+        }
+    }
+}
